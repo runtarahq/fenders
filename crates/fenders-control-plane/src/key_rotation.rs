@@ -201,6 +201,19 @@ pub async fn rotate(
     let bound = bound
         .ok_or_else(|| Error::invalid("migrate control-plane key identity before rotation"))?;
     if bound == target_id {
+        if current_id == target_id {
+            let rotated_here: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM audit WHERE action='control-plane-key.rotate' AND resource_id=$1)",
+            )
+            .bind(&target_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !rotated_here {
+                return Err(Error::invalid(
+                    "new key must differ from current encryption key",
+                ));
+            }
+        }
         tx.commit().await?;
         // This also recovers a lost publication after a committed rotation.
         publish(state, &target)?;

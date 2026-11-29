@@ -114,6 +114,8 @@ pub struct Store {
     /// The master encryption key's cipher: tenants' secrets. An edge has
     /// none ([`Store::edge_from_pool`]).
     cipher: Option<fernet::Fernet>,
+    /// Dedicated HKDF-derived cipher for opaque app-log pagination cursors.
+    log_cursor_cipher: Option<fernet::Fernet>,
     /// For run-channel credentials alone, under a key of its own: nothing
     /// encrypted with `cipher`, a tenant's secret among it, is one.
     pub(crate) channel_cipher: fernet::Fernet,
@@ -284,18 +286,58 @@ pub(crate) fn purpose_cipher(key: &str, purpose: &str) -> Result<fernet::Fernet>
         .ok_or_else(|| Error::invalid("invalid encryption key"))
 }
 
+/// Overwrites `bytes` with zeroes using volatile writes and a compiler fence
+/// so the compiler cannot elide clearing secret key material or plaintext.
+pub(crate) fn zeroize(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Reads a private secret/key file safely: refuses symlinks (`O_NOFOLLOW`),
+/// non-regular files (FIFOs/sockets/devices, opened with `O_NONBLOCK`), files
+/// readable by group/other (`mode & 0o077 != 0`), files not owned by the
+/// current effective UID, and files exceeding `max_bytes`.
+pub(crate) fn read_private_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(Error::invalid(format!(
+            "{label} must be a private owned regular file"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        zeroize(&mut bytes);
+        return Err(Error::invalid(format!("{label} exceeds {max_bytes} bytes")));
+    }
+    Ok(bytes)
+}
+
 /// The key derived from the encryption key `key` for one `purpose`.
 fn purpose_key(key: &str, purpose: &str) -> Result<String> {
     use base64::Engine;
     let invalid = || Error::invalid("invalid encryption key");
     let engine = base64::engine::general_purpose::URL_SAFE;
-    let secret = engine.decode(key.trim()).map_err(|_| invalid())?;
+    let mut secret = engine.decode(key.trim()).map_err(|_| invalid())?;
     let mut derived = [0u8; 32];
-    hkdf::Hkdf::<sha2::Sha256>::new(Some(b"fenders-purpose-key-v1"), &secret)
-        .expand(purpose.as_bytes(), &mut derived)
-        .map_err(|_| invalid())?;
+    let expand = hkdf::Hkdf::<sha2::Sha256>::new(Some(b"fenders-purpose-key-v1"), &secret)
+        .expand(purpose.as_bytes(), &mut derived);
+    zeroize(&mut secret);
+    expand.map_err(|_| invalid())?;
     let key = engine.encode(derived);
-    derived.fill(0);
+    zeroize(&mut derived);
     Ok(key)
 }
 
@@ -341,10 +383,12 @@ impl Store {
         let key = crate::key_rotation::read_key(&key)?;
         let cipher =
             fernet::Fernet::new(&key).ok_or_else(|| Error::invalid("invalid encryption key"))?;
+        let log_cursor_cipher = purpose_cipher(&key, crate::app_logs::CURSOR_PURPOSE)?;
         Self::assemble(
             pool,
             state,
             Some(cipher),
+            Some(log_cursor_cipher),
             purpose_cipher(&key, crate::run_channel::PURPOSE)?,
             digest(&key),
         )
@@ -355,13 +399,10 @@ impl Store {
     pub fn edge_from_pool(pool: PgPool, state: &Path) -> Result<Self> {
         private_directory(state)?;
         let file = state.join("edge.key");
-        if fs::symlink_metadata(&file)?.permissions().mode() & 0o077 != 0 {
-            return Err(Error::invalid(
-                "edge key file must not be readable by others",
-            ));
-        }
-        let edge: Value = serde_json::from_slice(&fs::read(&file)?)
-            .map_err(|_| Error::invalid("invalid edge key file"))?;
+        let mut raw = read_private_file(&file, 4096, "edge key file")?;
+        let edge: Value =
+            serde_json::from_slice(&raw).map_err(|_| Error::invalid("invalid edge key file"))?;
+        zeroize(&mut raw);
         let (Some(key_id), Some(channel)) =
             (edge["key_id"].as_str(), edge["run_channel_key"].as_str())
         else {
@@ -369,7 +410,7 @@ impl Store {
         };
         let channel =
             fernet::Fernet::new(channel).ok_or_else(|| Error::invalid("invalid edge key file"))?;
-        Self::assemble(pool, state, None, channel, key_id.to_owned())
+        Self::assemble(pool, state, None, None, channel, key_id.to_owned())
             .map(|store| store.serving(Serves::Edge))
     }
     pub async fn connect_edge(dsn: &str, state: &Path) -> Result<Self> {
@@ -389,6 +430,7 @@ impl Store {
         pool: PgPool,
         state: &Path,
         cipher: Option<fernet::Fernet>,
+        log_cursor_cipher: Option<fernet::Fernet>,
         channel_cipher: fernet::Fernet,
         encryption_key_id: String,
     ) -> Result<Self> {
@@ -397,6 +439,7 @@ impl Store {
             lock_waiters: std::sync::Arc::new(tokio::sync::Semaphore::new(LOCK_WAITERS)),
             state: state.canonicalize()?,
             cipher,
+            log_cursor_cipher,
             channel_cipher,
             encryption_key_id,
             public_egress: None,
@@ -476,6 +519,15 @@ impl Store {
     /// The master key's cipher, which an edge does not have.
     pub(crate) fn cipher(&self) -> Result<&fernet::Fernet> {
         self.cipher.as_ref().ok_or_else(|| {
+            Error::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this process holds no encryption key: ask the control plane",
+            )
+        })
+    }
+    /// The HKDF-derived cipher for opaque app-log pagination cursors.
+    pub(crate) fn log_cursor_cipher(&self) -> Result<&fernet::Fernet> {
+        self.log_cursor_cipher.as_ref().ok_or_else(|| {
             Error::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "this process holds no encryption key: ask the control plane",
@@ -808,8 +860,12 @@ impl Store {
         if !path.try_exists()? {
             private_file(&path, token("fnd_op_")?.as_bytes())?;
         }
-        let credential = fs::read_to_string(&path)?;
-        let credential = credential.trim();
+        let mut raw = read_private_file(&path, 512, "operator credential file")?;
+        let credential = std::str::from_utf8(&raw)
+            .map_err(|_| Error::invalid("invalid operator credential file"))?
+            .trim()
+            .to_owned();
+        zeroize(&mut raw);
         if !credential.starts_with("fnd_op_") || credential.len() > 256 {
             return Err(Error::invalid("invalid operator credential file"));
         }
@@ -818,11 +874,11 @@ impl Store {
         // which nothing could issue or renew a tenant's credentials). One
         // that was revoked, as a restore revokes every credential, stays so.
         sqlx::query("INSERT INTO credentials (id,token_hash,name,role,expires) VALUES ($1,$2,'bootstrap','operator','infinity') ON CONFLICT (token_hash) DO UPDATE SET expires='infinity' WHERE NOT credentials.revoked")
-            .bind(uid()).bind(digest(credential)).execute(&mut *tx).await?;
+            .bind(uid()).bind(digest(&credential)).execute(&mut *tx).await?;
         // And only it: a credential the file held before is revoked, so that
         // replacing the file and starting again is how one that leaked ends.
         sqlx::query("UPDATE credentials SET revoked=true WHERE role='operator' AND name='bootstrap' AND token_hash<>$1 AND NOT revoked")
-            .bind(digest(credential)).execute(&mut *tx).await?;
+            .bind(digest(&credential)).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(path)
     }
@@ -831,12 +887,24 @@ impl Store {
     /// in the transaction that acts for it, and before a change, whether its
     /// workspace may still be changed.
     pub(crate) async fn live_principal(tx: &mut Tx, p: &Principal) -> Result<()> {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM credentials WHERE id=$1 AND NOT revoked AND expires>now() AND role=$2 AND tenant_id IS NOT DISTINCT FROM $3 AND project_id IS NOT DISTINCT FROM $4 AND api_permissions IS NOT DISTINCT FROM $5)",
+        )
+        .bind(&p.id)
+        .bind(p.role.as_str())
+        .bind(&p.tenant_id)
+        .bind(&p.project_id)
+        .bind(
+            p.api_permissions
+                .as_ref()
+                .map(|permissions| serde_json::json!(permissions)),
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !valid {
+            return Err(Error::unauthorized());
+        }
         if let Some(tenant) = &p.tenant_id {
-            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM credentials WHERE id=$1 AND NOT revoked AND expires>now() AND role=$2 AND tenant_id=$3 AND project_id IS NOT DISTINCT FROM $4 AND api_permissions IS NOT DISTINCT FROM $5)")
-                .bind(&p.id).bind(p.role.as_str()).bind(tenant).bind(&p.project_id).bind(p.api_permissions.as_ref().map(|permissions| serde_json::json!(permissions))).fetch_one(&mut **tx).await?;
-            if !valid {
-                return Err(Error::unauthorized());
-            }
             let writing: bool = sqlx::query_scalar(
                 "SELECT COALESCE(current_setting('fenders.mutation',true),'')='true'",
             )

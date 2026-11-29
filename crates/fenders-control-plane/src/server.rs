@@ -439,25 +439,48 @@ impl Part {
 }
 
 fn database_url(path: Option<&std::path::Path>) -> Result<String, &'static str> {
-    use std::io::Read;
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
     let Some(path) = path else {
         return std::env::var("FENDERS_DATABASE_URL")
             .map_err(|_| "set FENDERS_DATABASE_URL or --database-url-file");
     };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| "cannot read database URL credential file")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot read database URL credential file")?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err("database URL credential file must be a private owned regular file");
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(8193).read_to_end(&mut bytes))
+    file.take(8193)
+        .read_to_end(&mut bytes)
         .map_err(|_| "cannot read database URL credential file")?;
     if bytes.len() > 8192 {
+        crate::store::zeroize(&mut bytes);
         return Err("database URL credential file exceeds 8192 bytes");
     }
-    let value = std::str::from_utf8(&bytes)
-        .map_err(|_| "database URL credential file is not UTF-8")?
-        .trim();
+    let value = match std::str::from_utf8(&bytes) {
+        Ok(s) => s.trim().to_owned(),
+        Err(_) => {
+            crate::store::zeroize(&mut bytes);
+            return Err("database URL credential file is not UTF-8");
+        }
+    };
+    crate::store::zeroize(&mut bytes);
     if value.is_empty() || value.contains('\0') {
         return Err("database URL credential file is empty or contains NUL");
     }
-    Ok(value.to_owned())
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -466,32 +489,50 @@ mod tests {
 
     #[test]
     fn database_credential_is_bounded_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("database-url");
+        let write_private = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
         assert_eq!(
             database_url(Some(&path)),
             Err("cannot read database URL credential file")
         );
         for input in [&b"\n  "[..], &b"postgresql://secret\0"[..]] {
-            std::fs::write(&path, input).unwrap();
+            write_private(input);
             assert!(database_url(Some(&path)).is_err());
         }
-        std::fs::write(&path, [255]).unwrap();
+        write_private(&[255]);
         assert_eq!(
             database_url(Some(&path)),
             Err("database URL credential file is not UTF-8")
         );
-        std::fs::write(&path, vec![b'x'; 8193]).unwrap();
+        write_private(&vec![b'x'; 8193]);
         assert_eq!(
             database_url(Some(&path)),
             Err("database URL credential file exceeds 8192 bytes")
         );
-        std::fs::write(&path, "postgresql://user:secret@localhost/fenders\n").unwrap();
+        write_private(b"postgresql://user:secret@localhost/fenders\n");
         assert_eq!(
             database_url(Some(&path)).unwrap(),
             "postgresql://user:secret@localhost/fenders"
         );
-        std::fs::write(&path, vec![b'x'; 8192]).unwrap();
+        write_private(&vec![b'x'; 8192]);
         assert_eq!(database_url(Some(&path)).unwrap().len(), 8192);
+        // Group-readable file and symlink must be rejected.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            database_url(Some(&path)),
+            Err("database URL credential file must be a private owned regular file")
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = root.path().join("database-url.link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(
+            database_url(Some(&link)),
+            Err("cannot read database URL credential file")
+        );
     }
 }

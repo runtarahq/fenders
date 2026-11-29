@@ -10,11 +10,26 @@ use rcgen::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 pub fn create(path: &Path, names: &BTreeMap<String, Vec<String>>) -> Result<Value> {
-    std::fs::create_dir_all(path)?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(Error::invalid(
+                "PKI path must be a directory, not a symlink",
+            ));
+        }
+    } else {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
     }
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::invalid(
+            "PKI path must be a directory, not a symlink",
+        ));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
     if std::fs::read_dir(path)?.next().is_some() {
         return Err(Error::invalid(
             "PKI directory must be empty; refusing identity rotation",

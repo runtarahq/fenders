@@ -47,12 +47,15 @@ pub fn key(path: &Path) -> Result<[u8; 32]> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
         return Err(Error::invalid(
-            "backup key must be a regular file with no group or other access",
+            "backup key must be a private owned regular file",
         ));
     }
     let mut bytes = Vec::new();
@@ -103,7 +106,7 @@ fn cipher(key: &[u8; 32], salt: &[u8]) -> Result<Aes256Gcm> {
         .expand(MAGIC, &mut derived)
         .map_err(|_| Error::internal())?;
     let cipher = Aes256Gcm::new_from_slice(&derived).map_err(|_| Error::internal())?;
-    derived.fill(0);
+    crate::store::zeroize(&mut derived);
     Ok(cipher)
 }
 pub fn encrypt(source: &Path, destination: &Path, key: &[u8; 32]) -> Result<()> {

@@ -76,7 +76,7 @@ async fn serve_closing_idle(
         };
         let _ = socket.set_nodelay(true);
         let acceptor = acceptor.clone();
-        let activity = Arc::new(Activity::default());
+        let activity = Arc::new(Activity::new());
         let seen = activity.clone();
         let router = router
             .clone()
@@ -139,7 +139,7 @@ async fn serve_closing_idle(
                 _ = idle => {}
             }
             connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+            let _ = tokio::time::timeout(DRAIN, connection).await;
         });
     }
     drop(listener);
@@ -151,7 +151,6 @@ async fn serve_closing_idle(
 }
 
 /// What a connection is doing, for deciding that it does nothing.
-#[derive(Default)]
 struct Activity {
     /// Requests being handled.
     handling: std::sync::atomic::AtomicUsize,
@@ -169,6 +168,14 @@ fn now() -> u64 {
 }
 
 impl Activity {
+    fn new() -> Self {
+        Self {
+            handling: std::sync::atomic::AtomicUsize::new(0),
+            last: std::sync::atomic::AtomicU64::new(now()),
+            upgraded: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     fn idle_for(&self, idle: Duration) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         !self.upgraded.load(SeqCst)
@@ -300,8 +307,10 @@ mod tests {
     async fn a_connection_is_idle_only_when_it_handles_nothing_and_was_not_upgraded() {
         use std::sync::atomic::Ordering::SeqCst;
         let _ = *EPOCH;
-        let activity = Activity::default();
-        activity.last.store(now(), SeqCst);
+        // Advance past IDLE before creating a new Activity to verify `last` is
+        // initialized to `now()` rather than 0.
+        tokio::time::advance(IDLE * 2).await;
+        let activity = Activity::new();
         assert!(!activity.idle_for(IDLE));
         tokio::time::advance(IDLE).await;
         assert!(activity.idle_for(IDLE));

@@ -2026,6 +2026,11 @@ fn pki_refuses_overwrite() {
     pki::create(root.path(), &names).unwrap();
     assert!(pki::create(root.path(), &names).is_err());
     assert!(Path::new(root.path()).join("ca.key").is_file());
+    // Refuses symlink destination directory.
+    let target = tempfile::tempdir().unwrap();
+    let link = root.path().join("pki-link");
+    std::os::unix::fs::symlink(target.path(), &link).unwrap();
+    assert!(pki::create(&link, &names).is_err());
 }
 
 #[tokio::test]
@@ -2131,17 +2136,20 @@ async fn restore_fences_edges_leases_shares_observations_candidates_and_incremen
         .await
         .unwrap();
     let app = source
-        .create_app(
+        .deploy_app(
             &operator,
             t,
             &p,
-            json!({
-                "name": "edge-app",
-                "artifact_id": artifact["id"],
-                "configuration": {"size": "s"},
-                "triggers": {"http": {"domain": "apps.test"}}
-            }),
-            "create-edge-app",
+            fenders_control_plane::apps::AppSubmission {
+                value: json!({
+                    "name": "edge-app",
+                    "artifact_id": artifact["id"],
+                    "configuration": {"size": "s"},
+                    "triggers": {"manual": false, "http": true}
+                }),
+                key: "create-edge-app",
+                domain: "apps.test",
+            },
         )
         .await
         .unwrap();

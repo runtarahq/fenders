@@ -14,6 +14,9 @@ fn main() {
     }
 }
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // Ensure no intermediate file or directory created by this tool is ever
+    // readable by group or other.
+    unsafe { libc::umask(0o077) };
     let args = Args::parse();
     let mut names = BTreeMap::new();
     for identity in args.identity {

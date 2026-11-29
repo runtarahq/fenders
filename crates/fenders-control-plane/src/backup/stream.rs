@@ -89,7 +89,7 @@ impl<W: Write> EncryptWriter<W> {
         }
         self.emit(&(encrypted.len() as u32).to_be_bytes())?;
         self.emit(&encrypted)?;
-        self.plain.fill(0);
+        crate::store::zeroize(&mut self.plain);
         self.plain.clear();
         self.index = next;
         Ok(())

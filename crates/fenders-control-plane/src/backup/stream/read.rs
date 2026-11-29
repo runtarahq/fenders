@@ -41,7 +41,7 @@ impl<R: Read> DecryptReader<R> {
         })
     }
     fn frame(&mut self) -> io::Result<()> {
-        self.plain.fill(0);
+        crate::store::zeroize(&mut self.plain);
         self.plain.clear();
         self.offset = 0;
         let mut length = [0; 4];
@@ -113,7 +113,7 @@ impl<R: Read> Read for DecryptReader<R> {
             && let Err(error) = self.frame()
         {
             self.failed = true;
-            self.plain.fill(0);
+            crate::store::zeroize(&mut self.plain);
             self.plain.clear();
             return Err(error);
         }
