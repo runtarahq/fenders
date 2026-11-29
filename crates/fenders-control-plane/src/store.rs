@@ -300,7 +300,11 @@ pub(crate) fn zeroize(bytes: &mut [u8]) {
 /// non-regular files (FIFOs/sockets/devices, opened with `O_NONBLOCK`), files
 /// readable by group/other (`mode & 0o077 != 0`), files not owned by the
 /// current effective UID, and files exceeding `max_bytes`.
-pub(crate) fn read_private_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+pub(crate) fn read_private_file(
+    path: &Path,
+    max_bytes: u64,
+    invalid_msg: &'static str,
+) -> Result<Vec<u8>> {
     use std::os::unix::fs::MetadataExt;
     let file = OpenOptions::new()
         .read(true)
@@ -311,16 +315,14 @@ pub(crate) fn read_private_file(path: &Path, max_bytes: u64, label: &str) -> Res
         || metadata.mode() & 0o077 != 0
         || metadata.uid() != unsafe { libc::geteuid() }
     {
-        return Err(Error::invalid(format!(
-            "{label} must be a private owned regular file"
-        )));
+        return Err(Error::invalid(invalid_msg));
     }
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
         zeroize(&mut bytes);
-        return Err(Error::invalid(format!("{label} exceeds {max_bytes} bytes")));
+        return Err(Error::invalid(invalid_msg));
     }
     Ok(bytes)
 }
@@ -399,7 +401,11 @@ impl Store {
     pub fn edge_from_pool(pool: PgPool, state: &Path) -> Result<Self> {
         private_directory(state)?;
         let file = state.join("edge.key");
-        let mut raw = read_private_file(&file, 4096, "edge key file")?;
+        let mut raw = read_private_file(
+            &file,
+            4096,
+            "edge key file must be a private owned regular file",
+        )?;
         let edge: Value =
             serde_json::from_slice(&raw).map_err(|_| Error::invalid("invalid edge key file"))?;
         zeroize(&mut raw);
@@ -842,7 +848,7 @@ impl Store {
         .fetch_one(&mut *tx)
         .await?;
         if unbound {
-            crate::key_rotation::validate_or_reencrypt(&mut tx, self.cipher()?, None).await?;
+            crate::key_rotation::validate_or_reencrypt(&mut tx.inner, self.cipher()?, None).await?;
         }
         sqlx::query("UPDATE recovery_barrier SET encryption_key_id=$1 WHERE singleton AND encryption_key_id IS NULL")
             .bind(&self.encryption_key_id).execute(&mut *tx).await?;
@@ -860,7 +866,11 @@ impl Store {
         if !path.try_exists()? {
             private_file(&path, token("fnd_op_")?.as_bytes())?;
         }
-        let mut raw = read_private_file(&path, 512, "operator credential file")?;
+        let mut raw = read_private_file(
+            &path,
+            512,
+            "operator credential file must be a private owned regular file",
+        )?;
         let credential = std::str::from_utf8(&raw)
             .map_err(|_| Error::invalid("invalid operator credential file"))?
             .trim()

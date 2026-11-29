@@ -983,7 +983,7 @@ async fn command_run_forwards_websocket_calls_to_owning_edge() {
                 value: json!({
                     "name": "ws-cmd-app",
                     "artifact_id": l.artifact,
-                    "configuration": {"size": "s", "websocket": true},
+                    "configuration": {"websocket": true},
                     "triggers": {"manual": true, "http": true}
                 }),
                 key: "create-ws-cmd-app",
@@ -994,11 +994,21 @@ async fn command_run_forwards_websocket_calls_to_owning_edge() {
         .unwrap();
     let app_id = s(&app["resource_id"]).to_owned();
     l.store.schedule().await.unwrap();
+    let http_execs = l
+        .store
+        .resources(&l.operator, &l.tenant, &l.project, "executions", None)
+        .await
+        .unwrap();
+    l.report(&node, &http_execs[0], "running", 1).await;
+    l.store.schedule().await.unwrap();
     // Place an open WebSocket connection on `owner`.
     let _rx = owner
         .sockets
         .open("conn-cmd-1", &app_id, &l.tenant, &l.project)
         .unwrap();
+    // Add a second worker so the manual command run has a free instance slot
+    // alongside the serving HTTP execution.
+    let cmd_node = l.node("ws-cmd-worker-2").await;
     // Trigger a manual command run of the app.
     let run = l
         .store
@@ -1021,7 +1031,7 @@ async fn command_run_forwards_websocket_calls_to_owning_edge() {
         .store
         .clone()
         .with_run_channel(channel())
-        .assignment(s(&node["id"]), &exec_id, generation)
+        .assignment(s(&cmd_node["id"]), &exec_id, generation)
         .await
         .unwrap()["spec"]["channel"]["credential"])
     .to_owned();

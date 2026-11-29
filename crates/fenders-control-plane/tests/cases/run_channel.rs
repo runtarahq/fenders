@@ -622,6 +622,11 @@ async fn an_outbound_grant_is_renewed_from_memory_and_across_a_restart() {
     let ask = |store: &Store, revision: i64, request: String, bytes: i64| {
         let router = run_channel::router(store.clone());
         let (path, bearer) = (path.clone(), bearer.clone());
+        let payload = if bytes > 0 {
+            json!({"expected_revision":revision,"request_id":request,"bytes":bytes,"sent":0})
+        } else {
+            json!({"expected_revision":revision,"request_id":request,"bytes":bytes})
+        };
         async move {
             let response = router
                 .oneshot(
@@ -629,10 +634,7 @@ async fn an_outbound_grant_is_renewed_from_memory_and_across_a_restart() {
                         .method("POST")
                         .uri(path)
                         .header("Authorization", format!("Bearer {bearer}"))
-                        .body(Body::from(
-                            json!({"expected_revision":revision,"request_id":request,"bytes":bytes})
-                                .to_string(),
-                        ))
+                        .body(Body::from(payload.to_string()))
                         .unwrap(),
                 )
                 .await
@@ -734,22 +736,20 @@ async fn an_outbound_grant_is_renewed_from_memory_and_across_a_restart() {
 #[tokio::test]
 async fn gate_epoch_advances_after_commit_preventing_stale_cache_poisoning() {
     let l = Lab::new().await;
-    let store = l.store.clone().with_run_channel(channel());
+    let store = l.store.clone().with_run_channel(
+        RunChannel::new("https://run.apps.test:9093", "fixture ca".into(), None).unwrap(),
+    );
     let node = l.node("epoch-worker").await;
     let op = l
         .create("epoch-run", json!({"artifact_id": l.artifact}))
         .await;
     store.schedule().await.unwrap();
     let e = l.run(&op).await;
-    let launch = store
-        .heartbeat(
-            s(&node["id"]),
-            json!({"boot_id":"test-boot","reports":[],"confinement":HOST_CONFINEMENT}),
-        )
+    let bearer = s(&store
+        .assignment(s(&node["id"]), s(&e["id"]), n(&e["generation"]))
         .await
-        .unwrap();
-    let spec = &launch["commands"][0]["spec"];
-    let bearer = s(&spec["channel"]["credential"]).to_owned();
+        .unwrap()["spec"]["channel"]["credential"])
+    .to_owned();
     let path = format!("/run/{}/{}/v1/run/output", s(&e["id"]), n(&e["generation"]));
     let batch = json!({
         "format_version": 1,
@@ -809,6 +809,6 @@ async fn gate_epoch_advances_after_commit_preventing_stale_cache_poisoning() {
     assert_eq!(store.gateway.gates.epoch(), epoch0 + 1);
     // The cached pre-commit launch must be invalidated immediately so the
     // disabled node is rejected on the very next call.
-    assert_eq!(send(store.clone()).await, StatusCode::CONFLICT);
+    assert_eq!(send(store.clone()).await, StatusCode::FORBIDDEN);
     l.finish().await;
 }

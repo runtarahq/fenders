@@ -1100,12 +1100,7 @@ async fn a_gateways_lease_is_held_and_a_dead_gateways_is_charged_conservatively(
     assert_eq!(usage(&l).await["transfer_allowance"]["bytes"], 750);
     let history = l
         .store
-        .usage_history(
-            &l.operator,
-            &l.tenant,
-            None,
-            fenders_control_plane::store::Page::default(),
-        )
+        .usage_history(&l.operator, &l.tenant, None, Default::default())
         .await
         .unwrap();
     assert_eq!(history["items"][0]["gateway_bytes"], 750);

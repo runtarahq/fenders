@@ -54,7 +54,7 @@ impl Hosts {
 
     /// `Some(None)`: nobody's. `Some(Some((workspace, requests a minute)))`.
     /// `None`: not remembered.
-    fn get(&self, hostname: &str) -> Option<Whose> {
+    pub(crate) fn get(&self, hostname: &str) -> Option<Whose> {
         let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         let (at, whose) = known.get(hostname)?;
         let kept = if whose.is_some() {

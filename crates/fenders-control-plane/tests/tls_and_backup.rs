@@ -822,6 +822,15 @@ async fn real_database_backup_and_fenced_restore() {
         .unwrap();
     assert_eq!(result["mode"], "fenced");
     let target = Store::connect(&target_dsn, &restored).await.unwrap();
+    // Pre-restore operator credential is revoked by restore fencing; mint a
+    // fresh bootstrap operator credential on the restored store.
+    assert_eq!(
+        target.authenticate(&token).await.unwrap_err().status,
+        StatusCode::UNAUTHORIZED
+    );
+    let _ = std::fs::remove_file(restored.join("operator.token"));
+    let restored_token = std::fs::read_to_string(target.bootstrap().await.unwrap()).unwrap();
+    let operator = target.authenticate(&restored_token).await.unwrap();
     for (index, id) in http_run_ids.iter().enumerate() {
         let state: String = sqlx::query_scalar("SELECT state FROM app_http_runs WHERE id=$1")
             .bind(id)
@@ -2144,7 +2153,6 @@ async fn restore_fences_edges_leases_shares_observations_candidates_and_incremen
                 value: json!({
                     "name": "edge-app",
                     "artifact_id": artifact["id"],
-                    "configuration": {"size": "s"},
                     "triggers": {"manual": false, "http": true}
                 }),
                 key: "create-edge-app",
@@ -2222,7 +2230,7 @@ async fn restore_fences_edges_leases_shares_observations_candidates_and_incremen
         .execute(&source.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO gateway_observations(session_id, key, kind, ready, busy) VALUES($1, $2, 'app', true, false)")
+    sqlx::query("INSERT INTO gateway_observations(session_id, key, kind, ready, busy) VALUES($1, $2, 'queue', true, false)")
         .bind(&session_id)
         .bind(app_id)
         .execute(&source.pool)
@@ -2252,6 +2260,7 @@ async fn restore_fences_edges_leases_shares_observations_candidates_and_incremen
         &root.path().join("source"),
         &archive,
         &key_path,
+        backup::DEFAULT_LIMIT,
     )
     .await
     .unwrap();

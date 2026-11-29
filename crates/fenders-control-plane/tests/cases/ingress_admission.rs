@@ -292,7 +292,11 @@ async fn only_a_change_to_what_serves_makes_the_gateway_read_again() {
 #[tokio::test]
 async fn gateway_rejects_smuggled_hosts_and_obfuscated_reserved_paths() {
     let l = Lab::new().await;
-    let gateway = api::gateway(api::ApiState::new(l.store.clone(), "apps.test"));
+    let gateway = api::gateway(api::ApiState {
+        store: l.store.clone(),
+        domain: "apps.test".into(),
+        tls: None,
+    });
 
     for bad_host in [
         "app.apps.test:/admin?x=",
@@ -347,7 +351,11 @@ async fn gateway_rejects_smuggled_hosts_and_obfuscated_reserved_paths() {
 #[tokio::test]
 async fn spoofed_websocket_upgrade_rejected_before_db_and_split_control_lists_open_sockets() {
     let l = Lab::new().await;
-    let gateway = api::gateway(api::ApiState::new(l.store.clone(), "apps.test"));
+    let gateway = api::gateway(api::ApiState {
+        store: l.store.clone(),
+        domain: "apps.test".into(),
+        tls: None,
+    });
 
     // A spoofed `Upgrade: websocket` without valid WebSocket handshake headers
     // must be rejected as 400 Bad Request before touching the database.
@@ -378,7 +386,7 @@ async fn spoofed_websocket_upgrade_rejected_before_db_and_split_control_lists_op
     let edge = Store::from_pool(l.store.pool.clone(), l.root.path())
         .unwrap()
         .serving(fenders_control_plane::store::Serves::Edge);
-    edge.gateway_flush().await.unwrap();
+    edge.flush_gateway().await.unwrap();
     let conn_id = uid();
     edge.websocket_opened(&conn_id, &app_id, "/chat")
         .await
@@ -399,7 +407,7 @@ async fn spoofed_websocket_upgrade_rejected_before_db_and_split_control_lists_op
     // Failed push refund (`unspend`) preserves available transfer lease bytes.
     let budgets = fenders_control_plane::lease::Budgets::default();
     let key = (l.tenant.clone(), l.project.clone());
-    budgets.grant(&key, "2026-11-01", 1024);
+    budgets.granted(&key, "2026-11-01", 1024, 1024);
     assert!(budgets.spend(&key, 600));
     assert!(!budgets.spend(&key, 600));
     budgets.unspend(&key, 600);

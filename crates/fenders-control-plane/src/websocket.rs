@@ -313,12 +313,24 @@ async fn event(
 pub async fn accept(state: ApiState, host: String, request: Request) -> Result<Response> {
     let _permit = crate::api::acquire_gateway_permit()?;
     let (mut parts, _) = request.into_parts();
-    // Validate the WebSocket upgrade handshake before touching the database or
+    // Validate the RFC 6455 upgrade headers before touching the database or
     // admission state, so spoofed `Upgrade: websocket` requests cannot bypass
     // gateway caches and rate limits to hammer PostgreSQL.
-    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
-        .await
-        .map_err(|_| Error::invalid("not a WebSocket request"))?;
+    if parts.method != axum::http::Method::GET
+        || !wanted(&parts.headers)
+        || parts
+            .headers
+            .get(header::SEC_WEBSOCKET_VERSION)
+            .and_then(|v| v.to_str().ok())
+            != Some("13")
+        || !parts
+            .headers
+            .get(header::SEC_WEBSOCKET_KEY)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|k| !k.is_empty())
+    {
+        return Err(Error::invalid("not a WebSocket request"));
+    }
     if state.store.gateway.outage.past_bound() {
         return Err(Error::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -343,6 +355,9 @@ pub async fn accept(state: ApiState, host: String, request: Request) -> Result<R
             "this app accepts no WebSocket connections",
         )
     })?;
+    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+        .await
+        .map_err(|_| Error::invalid("not a WebSocket request"))?;
     let id = uid();
     let path = parts
         .uri

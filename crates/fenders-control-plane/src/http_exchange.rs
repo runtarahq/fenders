@@ -772,11 +772,11 @@ mod tests {
         assert!(axum::body::to_bytes(piped, 100).await.is_err());
         assert_eq!(pumped.await.unwrap(), (5, Some(Cut::Broken)));
 
-        // The reader went away: the pump stops.
+        // The reader went away: the pump stops before admitting bytes to a dead reader.
         let (tx, piped) = pipe();
         drop(piped);
         let cut = pump(Body::from("x"), tx, None, |_| async { true }).await;
-        assert_eq!(cut, (1, Some(Cut::Unread)));
+        assert_eq!(cut, (0, Some(Cut::Unread)));
     }
 
     #[tokio::test(start_paused = true)]
