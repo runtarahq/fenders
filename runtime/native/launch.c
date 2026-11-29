@@ -607,18 +607,18 @@ int main(int argc,char **argv) {
     // SYSCALL enters this stub at CPL0; return at CPL0 without SYSRET.
     const uint8_t stub[]={0x52,0x66,0xba,0x10,0x05,0xef,0x5a,0x50,0x0f,0x20,0xd8,0x0f,0x22,0xd8,0x58,0xff,0xe1};
     memcpy(mem+0x80000,stub,sizeof(stub));permissions(0x80000,PAGE,1);
-    strcpy((char *)mem+ram-8192,"fenders-http-runtime");
-    strcpy((char *)mem+ram-8128,"/component.cwasm");
+    strcpy((char *)mem+ram-17664,"fenders-http-runtime");
+    strcpy((char *)mem+ram-17600,"/component.cwasm");
     CHECK(getrandom(mem+ram-512,16,0));
-    uint64_t initial_sp=ram-16384,*stack=(void *)(mem+initial_sp);unsigned si=0;
-    stack[si++]=component_path?2:1;stack[si++]=ram-8192;if(component_path)stack[si++]=ram-8128;stack[si++]=0;
+    uint64_t initial_sp=ram-24576,*stack=(void *)(mem+initial_sp);unsigned si=0;
+    stack[si++]=component_path?2:1;stack[si++]=ram-17664;if(component_path)stack[si++]=ram-17600;stack[si++]=0;
     if(argc==4) {
         size_t env_size;uint8_t *env=read_file(argv[3],&env_size);
-        if(!env_size || env_size>4096 || env[env_size-1]){fprintf(DIAGNOSTICS,"invalid environment\n");return 2;}
-        memcpy(mem+ram-8000,env,env_size);free(env);
+        if(!env_size || env_size>16384 || env[env_size-1]){fprintf(DIAGNOSTICS,"invalid environment\n");return 2;}
+        memcpy(mem+ram-17408,env,env_size);free(env);
         for(size_t pos=0;pos<env_size;) {
             if(si>=200){fprintf(DIAGNOSTICS,"too many environment entries\n");return 2;}
-            stack[si++]=ram-8000+pos;pos+=strlen((char *)mem+ram-8000+pos)+1;
+            stack[si++]=ram-17408+pos;pos+=strlen((char *)mem+ram-17408+pos)+1;
         }
     }
     stack[si++]=0;

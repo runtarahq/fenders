@@ -1,4 +1,4 @@
-//! The launcher's fixed guest environment region is 4096 bytes. Validate the
+//! The launcher's fixed guest environment region is 16384 bytes. Validate the
 //! exact encoding before allocating a worker, and use the same bytes at launch.
 use fenders_node_protocol::{
     error::{Error, Result},
@@ -146,7 +146,7 @@ pub fn encode(spec: &Value) -> Result<Vec<u8>> {
     }
     if bytes.len() > fenders_service_trust::MAX_GUEST_ENV_BYTES {
         return Err(Error::invalid(
-            "configuration and network policy exceed the 4096-byte guest environment limit",
+            "configuration and network policy exceed the 16384-byte guest environment limit",
         ));
     }
     Ok(bytes)
@@ -276,17 +276,35 @@ mod tests {
     }
     #[test]
     fn exact_environment_limit_includes_internal_policy_and_terminators() {
-        let mut source = json!({"artifact":"a".repeat(64),"env":{"PADDING":""},"http_allow":(0..20).map(|i|format!("https://{}.h{i}.test:8443", "x".repeat(60))).collect::<Vec<_>>(),"tcp_allow":(1..=32).map(|i|format!("10.50.0.{i}:5432")).collect::<Vec<_>>()});
+        let mut source = json!({"artifact":"a".repeat(64),"env":{},"http_allow":(0..20).map(|i|format!("https://{}.h{i}.test:8443", "x".repeat(60))).collect::<Vec<_>>(),"tcp_allow":(1..=32).map(|i|format!("10.50.0.{i}:5432")).collect::<Vec<_>>()});
         let initial = encode(&validate_spec(&source).unwrap()).unwrap();
-        let remaining = fenders_service_trust::MAX_GUEST_ENV_BYTES - initial.len();
-        assert!(remaining < 1900);
-        source["env"]["PADDING"] = json!("x".repeat(remaining));
+        let mut remaining = fenders_service_trust::MAX_GUEST_ENV_BYTES - initial.len();
+        let env = source["env"].as_object_mut().unwrap();
+        let mut idx = 0usize;
+        while remaining > 0 {
+            let key = format!("PAD_{idx:02}");
+            let overhead = key.len() + 2; // '=' + NUL
+            if remaining <= overhead {
+                // Trim the last pad slightly so this final key lands exactly on the byte ceiling.
+                let prev_key = format!("PAD_{:02}", idx - 1);
+                let prev = env[&prev_key].as_str().unwrap().len();
+                let need = overhead + 1 - remaining;
+                env.insert(prev_key, json!("x".repeat(prev - need)));
+                remaining += need;
+            }
+            let value_len = (remaining - overhead).min(1024);
+            env.insert(key, json!("x".repeat(value_len)));
+            remaining -= overhead + value_len;
+            idx += 1;
+        }
         let spec = validate_spec(&source).unwrap();
         assert_eq!(
             encode(&spec).unwrap().len(),
             fenders_service_trust::MAX_GUEST_ENV_BYTES
         );
-        source["env"]["PADDING"] = json!("x".repeat(remaining + 1));
+        let last_key = format!("PAD_{:02}", idx - 1);
+        let last_len = source["env"][&last_key].as_str().unwrap().len();
+        source["env"][&last_key] = json!("x".repeat(last_len + 1));
         assert!(validate_spec(&source).is_err());
         let empty = validate_spec(&json!({"artifact":"a".repeat(64)})).unwrap();
         assert!(

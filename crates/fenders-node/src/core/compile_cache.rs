@@ -93,7 +93,7 @@ pub(super) fn store(node: &Node, scope: &str) -> Result<PathBuf> {
 }
 
 fn entry(store: &Path, key: &[u8]) -> PathBuf {
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = digest(key);
     store.join(&hex[..2]).join(hex)
 }
 
@@ -142,9 +142,17 @@ pub(super) fn store_records(
             .create_new(true)
             .mode(0o600)
             .open(&staged)?;
-        out.write_all(&value)?;
-        readable_by_compiler(&staged, compiler_gid, false)?;
-        fs::rename(&staged, &path)?;
+        let published = (|| -> Result<()> {
+            out.write_all(&value)?;
+            drop(out);
+            readable_by_compiler(&staged, compiler_gid, false)?;
+            fs::rename(&staged, &path)?;
+            Ok(())
+        })();
+        if let Err(error) = published {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
         stored += 1;
     }
     Ok(stored)
@@ -363,5 +371,20 @@ mod tests {
         // What is stored already costs nothing.
         assert_eq!(merge.entries, 0);
         assert_eq!(store_records(&store, &records, &mut merge, None).unwrap(), 0);
+    }
+    #[test]
+    fn max_length_keys_store_under_name_max_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let records = dir.path().join("records");
+        let long_key = [0xab; MAX_KEY];
+        fs::write(&records, record(&long_key, b"compiled-bytes")).unwrap();
+        assert_eq!(
+            store_records(&store, &records, &mut Merge::default(), None).unwrap(),
+            1
+        );
+        let stored_path = entry(&store, &long_key);
+        assert_eq!(stored_path.file_name().unwrap().len(), 64);
+        assert_eq!(fs::read(&stored_path).unwrap(), b"compiled-bytes");
     }
 }

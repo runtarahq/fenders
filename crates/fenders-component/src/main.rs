@@ -80,7 +80,9 @@ fn run() -> Result<ExitCode> {
     } else {
         let caches = caches();
         let compiled = fenders_component::compile_cached(&wasm, caches.as_ref());
-        if let Some(caches) = &caches {
+        if compiled.is_ok()
+            && let Some(caches) = &caches
+        {
             caches.inspection.finish();
             caches.code.finish();
         }

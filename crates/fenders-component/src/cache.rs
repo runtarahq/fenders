@@ -9,6 +9,7 @@
 //!
 //! The record format and store layout are the node's too
 //! (`fenders-node`'s `compile_cache`): keep the two in step.
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -24,12 +25,14 @@ pub const MAX_VALUE: usize = 64 * 1024 * 1024;
 /// 128 MiB file-size limit; entries past it are not recorded.
 pub const MAX_RECORDS: u64 = 120 * 1024 * 1024;
 
-/// An entry's path in a store: `<store>/<first byte>/<key>`, in hex.
+/// An entry's path in a store: `<store>/<first byte>/<sha256(key)>`, keeping
+/// filenames at 64 bytes (well under Linux's 255-byte `NAME_MAX`) for any key
+/// up to `MAX_KEY`.
 pub fn entry_path(store: &Path, key: &[u8]) -> Option<PathBuf> {
     if key.is_empty() || key.len() > MAX_KEY {
         return None;
     }
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = format!("{:x}", Sha256::digest(key));
     Some(store.join(&hex[..2]).join(hex))
 }
 
@@ -119,5 +122,22 @@ impl wasmtime::CacheStore for Cache {
             *records = None;
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_path_hashes_long_keys_within_name_max() {
+        let store = Path::new("/tmp/store");
+        assert!(entry_path(store, &[]).is_none());
+        assert!(entry_path(store, &[0x42; MAX_KEY + 1]).is_none());
+        let path = entry_path(store, &[0x42; MAX_KEY]).unwrap();
+        let file = path.file_name().unwrap().to_str().unwrap();
+        assert_eq!(file.len(), 64);
+        assert!(file.len() <= 255);
+        assert_eq!(path.parent().unwrap().file_name().unwrap(), &file[..2]);
     }
 }
