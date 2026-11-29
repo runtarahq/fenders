@@ -19,6 +19,15 @@ fn cli_returns_only_bounded_identity_bound_rejection_categories() {
     );
     let cases = [
         (b"\0asm\x0d\0\x01\0broken".to_vec(), "invalid-component"),
+        // Features accepted by WasmFeatures::all() but disabled in Wasmtime 50
+        // (e.g. memory64) must be rejected permanently rather than retried.
+        (
+            wat::parse_str(
+                r#"(component (core module $m (memory i64 1) (func (export "run") (result i32) i32.const 0)) (core instance $i (instantiate $m)) (func $run (result (result)) (canon lift (core func $i "run"))) (instance $cli (export "run" (func $run))) (export "wasi:cli/run@0.2.0" (instance $cli)))"#,
+            )
+            .unwrap(),
+            "invalid-component",
+        ),
         (
             wat::parse_str("(component)").unwrap(),
             "incompatible-entry-points",

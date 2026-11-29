@@ -89,7 +89,7 @@ fn inspect_cached(wasm: &[u8], cache: Option<&Arc<cache::Cache>>) -> Result<Insp
     cached(&mut config, cache)?;
     let engine = Engine::new(&config)?;
     let component = Component::new(&engine, wasm)
-        .map_err(anyhow::Error::from)
+        .map_err(|_| Rejection::InvalidComponent)
         .context("component validation failed")?;
     let mut linker = Linker::<Host>::new(&engine);
     // Match the runtime's host interface set, not a string-based WASI allowlist.
