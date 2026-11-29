@@ -1823,10 +1823,11 @@ async fn gateway_dispatch_tracked(
                 meter: meter.clone(),
                 armed: true,
             };
-            Ok::<_, Error>((route, lease, meter, settle))
+            Ok::<_, Error>((route, lease, meter, settle, permit))
         })
     };
-    let (route, lease, meter, settle) = admission.await.map_err(|_| Error::internal())??;
+    let (route, lease, meter, settle, permit) =
+        admission.await.map_err(|_| Error::internal())??;
     use crate::http_exchange::{Message, Offer, pipe, pump};
     // The app's shim takes the request from the exchange and posts the
     // answer there: no node is called. Neither body is held whole.
@@ -1912,27 +1913,34 @@ async fn gateway_dispatch_tracked(
         Ok((mut response, answer)) => {
             // The response's head goes to the client now; its body follows
             // as the app sends it, and the request is settled when that ends.
-            let (tx, response_body) = pipe();
+            let (tx, response_body, abort) = crate::http_exchange::pipe_abortable();
             *response.body_mut() = response_body;
             let status = response.status().as_u16();
             let store = state.store.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let admit = meter.clone();
-                let download = pump(answer, tx, Some(GATEWAY_STREAM_IDLE), move |bytes| {
-                    let admit = admit.clone();
-                    async move { admit.admit(Way::Out, bytes).await }
-                });
-                tokio::pin!(download);
-                let limit = tokio::time::sleep(GATEWAY_STREAM_LIMIT);
-                tokio::pin!(limit);
-                let mut renew = tokio::time::interval(GATEWAY_RENEW);
-                renew.tick().await;
-                let whole = loop {
-                    tokio::select! {
-                        (_, cut) = &mut download => break cut.is_none(),
-                        _ = &mut limit => break false,
-                        _ = renew.tick() => meter.renew().await,
+                let whole = {
+                    let download = pump(answer, tx, Some(GATEWAY_STREAM_IDLE), move |bytes| {
+                        let admit = admit.clone();
+                        async move { admit.admit(Way::Out, bytes).await }
+                    });
+                    tokio::pin!(download);
+                    let limit = tokio::time::sleep(GATEWAY_STREAM_LIMIT);
+                    tokio::pin!(limit);
+                    let mut renew = tokio::time::interval(GATEWAY_RENEW);
+                    renew.tick().await;
+                    loop {
+                        tokio::select! {
+                            (_, cut) = &mut download => break cut.is_none(),
+                            _ = &mut limit => {
+                                // Signal truncation before `download` (and its `tx`) drops
+                                // so the client never sees a clean EOF on a truncated body.
+                                abort.abort();
+                                break false;
+                            }
+                            _ = renew.tick() => meter.renew().await,
+                        }
                     }
                 };
                 // A request body the app did not read to its end is not

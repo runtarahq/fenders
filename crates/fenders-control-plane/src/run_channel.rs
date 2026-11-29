@@ -459,7 +459,8 @@ pub(crate) async fn dispatch(State(store): State<Store>, request: Request) -> Re
             ));
         }
         let body = axum::body::Body::new(Prefixed::new(rest, body));
-        let (_, cut) = pump(body, tx, None, |_| async { true }).await;
+        const RESPONSE_BODY_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+        let (_, cut) = pump(body, tx, Some(RESPONSE_BODY_IDLE), |_| async { true }).await;
         store.exchange.finished(execution, id);
         return Ok(Json(json!({"delivered": cut.is_none()})).into_response());
     }
