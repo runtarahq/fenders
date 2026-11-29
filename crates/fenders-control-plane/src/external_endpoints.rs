@@ -306,9 +306,9 @@ impl Store {
         if let Some(op) = Self::idem(&mut tx, tenant, project, key, &request).await? {
             return Ok(op);
         }
-        if let Some(https) = optional(&mut tx,"SELECT origin FROM external_https_endpoints WHERE id=$1 AND tenant_id=$2 AND project_id=$3",args![endpoint,tenant,project]).await? {
+        if let Some(https) = optional(&mut tx,"SELECT origin FROM external_https_endpoints WHERE id=$1 AND tenant_id=$2 AND project_id=$3 AND NOT deleted",args![endpoint,tenant,project]).await? {
             let in_use = one(&mut tx,"SELECT EXISTS(SELECT 1 FROM app_https_connections WHERE tenant_id=$1 AND project_id=$2 AND origin=$3 AND state<>'revoked') blocked",args![tenant,project,https["origin"]]).await?;
-            if b(&in_use["blocked"]) { return Err(conflict("disconnect this endpoint from apps and wait for access removal before removing it")); }
+            if b(&in_use["blocked"]) { return Err(conflict("disconnect this endpoint from apps and wait for access removal before removing it").coded("in_use")); }
             exec(&mut tx,"UPDATE external_https_endpoints SET deleted=true WHERE id=$1",args![endpoint]).await?;
             let mut op = Self::operation(&mut tx,tenant,project,key,&request,endpoint,"remove-external-endpoint").await?;
             Self::complete_operation(&mut tx,&mut op).await?;
@@ -318,7 +318,7 @@ impl Store {
         }
         one(
             &mut tx,
-            "SELECT id FROM external_endpoints WHERE id=$1 AND tenant_id=$2 AND project_id=$3",
+            "SELECT id FROM external_endpoints WHERE id=$1 AND tenant_id=$2 AND project_id=$3 AND NOT deleted",
             args![endpoint, tenant, project],
         )
         .await?;
@@ -326,7 +326,8 @@ impl Store {
         if b(&in_use["blocked"]) {
             return Err(conflict(
                 "disconnect this endpoint from apps and wait for access removal before removing it",
-            ));
+            )
+            .coded("in_use"));
         }
         exec(
             &mut tx,

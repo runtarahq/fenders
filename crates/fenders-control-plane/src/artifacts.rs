@@ -62,11 +62,14 @@ impl Store {
         identity(artifact)?;
         let artifact_row = one(
             &mut tx,
-            "SELECT retired_at FROM artifacts WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            "SELECT retired_at,EXISTS(SELECT 1 FROM audit WHERE tenant_id=$1 AND resource_id=$3 AND action='artifact.delete') AS deleted FROM artifacts WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             args![tenant, project, artifact],
         )
         .await?;
         if !artifact_row["retired_at"].is_null() {
+            if b(&artifact_row["deleted"]) {
+                return Err(Error::missing());
+            }
             return Err(Error::new(
                 axum::http::StatusCode::GONE,
                 "Unused upload expired. Upload the component again.",

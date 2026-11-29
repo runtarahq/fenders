@@ -453,6 +453,7 @@ impl Store {
             return Err(Error::missing());
         }
         if let Some(project) = &value.project_id {
+            identity(project).map_err(|_| Error::invalid("invalid project id"))?;
             Self::project(&mut tx, p, tenant, project, false).await?;
         }
         let request = json!({"kind":"api-key.create","tenant":tenant,"value":value});

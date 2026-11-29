@@ -43,7 +43,7 @@ CREATE TRIGGER app_edges_gates AFTER INSERT OR DELETE OR UPDATE ON app_edges
 /// An edge `r` as the API shows it: what it was registered with, whether
 /// it drains, whether a process serves as it now, and how many apps it owns.
 const EDGE: &str = "jsonb_build_object('id',r.id,'name',r.name,'cert_sha256',r.cert_sha256,'endpoint',r.endpoint,'draining',r.draining,'created',r.created,
-    'live',EXISTS(SELECT 1 FROM gateway_sessions g WHERE g.edge_id=r.id AND g.seen>clock_timestamp()-interval '15 seconds'),
+    'live',(COALESCE(r.seen>clock_timestamp()-interval '15 seconds',false) OR EXISTS(SELECT 1 FROM gateway_sessions g WHERE g.edge_id=r.id AND g.seen>clock_timestamp()-interval '15 seconds')),
     'apps',(SELECT count(*) FROM app_edges a WHERE a.edge_id=r.id))";
 
 impl Store {

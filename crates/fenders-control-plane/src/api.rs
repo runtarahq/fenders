@@ -78,12 +78,41 @@ pub fn edge(store: Store) -> Router {
 }
 
 async fn edge_dispatch(State(store): State<Store>, req: Request) -> Result<Response> {
+    let request_id = crate::model::uid();
+    let head = req.method() == axum::http::Method::HEAD;
+    let mut response = match edge_dispatch_inner(&store, req).await {
+        Ok(response) => response,
+        Err(error) => error_response(error, &request_id),
+    };
+    if head {
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    let headers = response.headers_mut();
+    headers.insert(
+        "X-Request-Id",
+        request_id.parse().map_err(|_| Error::internal())?,
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+async fn edge_dispatch_inner(store: &Store, req: Request) -> Result<Response> {
     let (parts, _) = req.into_parts();
     let method = match parts.method.as_str() {
         "HEAD" => "GET",
         method => method,
     };
-    match (method, parts.uri.path()) {
+    let path = parts.uri.path();
+    if matches!(path, "/healthz" | "/readyz" | "/v1/control-plane/status") && method != "GET" {
+        return Err(
+            Error::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+                .with_header(header::ALLOW, "GET, HEAD"),
+        );
+    }
+    match (method, path) {
         ("GET", "/healthz") => Ok(Json(json!({"status":"ok"})).into_response()),
         // An edge is ready while it serves, from memory if it must: what
         // watches it is to take it out only when it serves nothing.
@@ -104,11 +133,7 @@ async fn edge_dispatch(State(store): State<Store>, req: Request) -> Result<Respo
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .ok_or_else(Error::unauthorized)?;
             let p = store.authenticate(token).await?;
-            Ok((
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(store.background_status(&p)?),
-            )
-                .into_response())
+            Ok(Json(store.background_status(&p)?).into_response())
         }
         _ => Err(Error::missing()),
     }
@@ -200,47 +225,49 @@ fn offered(key: &str) -> Option<&str> {
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| Error::invalid("invalid or missing fields"))
 }
+fn error_response(error: Error, request_id: &str) -> Response {
+    // Out of allowance is not too many requests: nothing is cured
+    // by asking again later, so it is not answered as a rate is.
+    let status = if error.code() == crate::db::QUOTA {
+        StatusCode::CONFLICT
+    } else {
+        error.status
+    };
+    let mut response = (
+        status,
+        Json(json!({"error":error.message,"code":error.code(),"request_id":request_id})),
+    )
+        .into_response();
+    if let Some((name, value)) = error.header
+        && let Ok(value) = header::HeaderValue::from_str(&value)
+    {
+        response.headers_mut().insert(name, value);
+    }
+    // What was wanted, as a client that negotiates would ask.
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
+        );
+    }
+    // A rate that does not say when it turns is one of things in
+    // progress (uploads, lookups): there is room in a moment.
+    if status == StatusCode::TOO_MANY_REQUESTS
+        && !response.headers().contains_key(header::RETRY_AFTER)
+    {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    }
+    response
+}
+
 async fn dispatch(State(state): State<ApiState>, req: Request) -> Result<Response> {
     let request_id = crate::model::uid();
     let head = req.method() == axum::http::Method::HEAD;
     let mut response = match dispatch_inner(State(state), req).await {
         Ok(response) => response,
-        Err(error) => {
-            // Out of allowance is not too many requests: nothing is cured
-            // by asking again later, so it is not answered as a rate is.
-            let status = if error.code() == crate::db::QUOTA {
-                StatusCode::CONFLICT
-            } else {
-                error.status
-            };
-            let mut response = (
-                status,
-                Json(json!({"error":error.message,"code":error.code(),"request_id":request_id})),
-            )
-                .into_response();
-            if let Some((name, value)) = error.header
-                && let Ok(value) = header::HeaderValue::from_str(&value)
-            {
-                response.headers_mut().insert(name, value);
-            }
-            // What was wanted, as a client that negotiates would ask.
-            if status == StatusCode::UNAUTHORIZED {
-                response.headers_mut().insert(
-                    header::WWW_AUTHENTICATE,
-                    header::HeaderValue::from_static("Bearer"),
-                );
-            }
-            // A rate that does not say when it turns is one of things in
-            // progress (uploads, lookups): there is room in a moment.
-            if status == StatusCode::TOO_MANY_REQUESTS
-                && !response.headers().contains_key(header::RETRY_AFTER)
-            {
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-            }
-            response
-        }
+        Err(error) => error_response(error, &request_id),
     };
     // HEAD is GET without what it would have said.
     if head {
@@ -315,6 +342,11 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(Error::unauthorized)?;
     let p = store.authenticate(token).await?;
+    // A path that matches no route under any method is 404 for every caller,
+    // including tenant keys outside `/v1/workspaces/*`.
+    if !METHODS.iter().any(|m| exists(m)) {
+        return Err(Error::missing());
+    }
     // A route that is one, asked with a method it does not take, is told
     // which it takes. A key is told nothing of the operator's routes: its request for one that exists
     // is refused below as it always was, and here it hears only of the
@@ -480,7 +512,11 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
                 "http-sample",
             ],
         ) => {
-            let sample = parse::<HttpSample>(&bytes)?;
+            let sample = if bytes.is_empty() {
+                HttpSample::default()
+            } else {
+                parse::<HttpSample>(&bytes)?
+            };
             let hostname = store
                 .app_sample_hostname_for(&p, tenant, project, app, &sample.method, &sample.path)
                 .await?;
@@ -601,6 +637,7 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
             issued
         }
         ("DELETE", ["v1", "workspaces", tenant, "api-keys", id]) => {
+            no_body(&bytes)?;
             store.revoke_credential(&p, tenant, id).await?
         }
         ("GET", ["v1", "workspaces", tenant, "usage", "history"]) => {
@@ -932,6 +969,9 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
                 "cancel",
             ],
         ) => {
+            if !bytes.is_empty() {
+                return Err(Error::invalid("cancelling a run takes no body"));
+            }
             store
                 .cancel_app_run(&p, tenant, project, app, run, key)
                 .await?
@@ -1049,7 +1089,7 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
                 .map_err(|_| Error::invalid("invalid version page query"))?
                 .0;
             store
-                .app_versions(&p, tenant, project, app, page.before)
+                .app_version_page(&p, tenant, project, app, page)
                 .await?
         }
         (
@@ -1402,6 +1442,16 @@ struct HttpSample {
     path: String,
     content_type: Option<String>,
     body: Option<String>,
+}
+impl Default for HttpSample {
+    fn default() -> Self {
+        Self {
+            method: sample_method(),
+            path: sample_path(),
+            content_type: None,
+            body: None,
+        }
+    }
 }
 fn sample_method() -> String {
     "GET".into()

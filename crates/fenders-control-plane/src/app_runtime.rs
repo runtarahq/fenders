@@ -211,7 +211,7 @@ impl Store {
         Self::project(&mut tx, p, tenant, project, false).await?;
         Self::app_row(&mut tx, tenant, project, app).await?;
         let cursor = if let Some(before) = page.before {
-            identity(&before)?;
+            identity(&before).map_err(|_| Error::invalid("invalid page cursor"))?;
             one(&mut tx,&format!("SELECT * FROM {table} WHERE tenant_id=$1 AND project_id=$2 AND app_id=$3 AND id=$4{filter}"),args![tenant,project,app,before]).await?
         } else {
             Value::Null
@@ -809,6 +809,9 @@ impl Store {
         key: &str,
     ) -> Result<Value> {
         let run = self.app_run(p, tenant, project, app, run).await?;
+        if run["source"] == "http" {
+            return Err(conflict("HTTP request runs cannot be cancelled"));
+        }
         let Some(execution) = run["execution_id"].as_str() else {
             return Err(Error::new(
                 axum::http::StatusCode::CONFLICT,
