@@ -28,7 +28,6 @@ libc = "0.2"
 url = "2"
 percent-encoding = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pemfile = "2"
 base64 = "0.22"
 ipnet = { version = "2", features = ["serde"] }
 aes-gcm = "0.10"

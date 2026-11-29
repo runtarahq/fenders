@@ -94,22 +94,21 @@ impl Forwarder {
     /// Edges are reached with the certificate `cert` and key `key`, and
     /// verified against `ca` and their registered pins.
     pub fn new(ca: &Path, cert: &Path, key: &Path) -> Result<Self> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
         let mut roots = rustls::RootCertStore::empty();
-        for certificate in
-            rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(ca)?))
+        for certificate in CertificateDer::pem_file_iter(ca)
+            .map_err(|_| Error::invalid("invalid CA certificate"))?
         {
             roots
                 .add(certificate.map_err(|_| Error::invalid("invalid CA certificate"))?)
                 .map_err(|_| Error::invalid("invalid CA certificate"))?;
         }
-        let chain: Vec<_> =
-            rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(cert)?))
-                .collect::<std::result::Result<_, _>>()
-                .map_err(|_| Error::invalid("invalid edge certificate"))?;
-        let private =
-            rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(key)?))
-                .map_err(|_| Error::invalid("invalid edge key"))?
-                .ok_or_else(|| Error::invalid("missing edge key"))?;
+        let chain: Vec<_> = CertificateDer::pem_file_iter(cert)
+            .map_err(|_| Error::invalid("invalid edge certificate"))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| Error::invalid("invalid edge certificate"))?;
+        let private = PrivateKeyDer::from_pem_file(key)
+            .map_err(|_| Error::invalid("invalid or missing edge key"))?;
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

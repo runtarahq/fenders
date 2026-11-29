@@ -286,7 +286,14 @@ fn the_lockfile_holds_no_release_with_an_advisory_this_audit_found() {
     // What only signing people in and mailing them needed is not built at
     // all: an identity-provider client, an SMTP client, and the RSA under
     // the first.
-    for gone in ["openidconnect", "lettre", "rsa", "oauth2", "crypto-bigint"] {
+    for gone in [
+        "openidconnect",
+        "lettre",
+        "rsa",
+        "oauth2",
+        "crypto-bigint",
+        "rustls-pemfile",
+    ] {
         assert!(locked(gone).is_empty(), "{gone}");
     }
     // Nothing is listed as an advisory that cannot be acted on.

@@ -429,8 +429,10 @@ impl Store {
             return Err(Error::invalid("CA certificate exceeds 4096 bytes"));
         }
         if !ca.is_empty() {
-            let certs =
-                rustls_pemfile::certs(&mut ca.as_bytes()).collect::<std::io::Result<Vec<_>>>()?;
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            let certs = CertificateDer::pem_slice_iter(ca.as_bytes())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| Error::invalid("invalid CA certificate"))?;
             if certs.is_empty() {
                 return Err(Error::invalid("CA certificate must be PEM"));
             }
