@@ -156,6 +156,16 @@ fn confined(channel: u16, other: u16) -> i32 {
             "privileges of a setuid program",
             libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1,
         );
+        expect(
+            "re-enabling dumpability",
+            libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) < 0 && errno() == libc::EPERM,
+        );
+        let mut fds = [-1; 2];
+        expect(
+            "non-unix socketpair",
+            libc::socketpair(libc::AF_INET, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) < 0
+                && errno() == libc::EPERM,
+        );
     }
     for gap in &gaps {
         eprintln!("not as confined: {gap}");

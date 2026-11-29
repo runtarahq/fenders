@@ -516,6 +516,17 @@ static SPAWNING: Mutex<()> = Mutex::new(());
 /// ([`Node::with_local_destinations`]).
 static LOCAL_DESTINATIONS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Enables or disables local (loopback / link-local) guest destinations for
+/// this process. Used by `fenders-shim` when invoked with `--local-destinations`.
+pub fn set_local_destinations(allowed: bool) {
+    LOCAL_DESTINATIONS.store(allowed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process allows local (loopback / link-local) guest destinations.
+pub fn local_destinations() -> bool {
+    LOCAL_DESTINATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A run's destination is another host. The node's own loopback services,
 /// the link-local range (a cloud's instance metadata among it), and the
 /// unspecified, multicast and broadcast addresses are refused here whatever
@@ -592,6 +603,53 @@ fn probe(command: &mut Command) -> Result<std::process::Output> {
         stderr: Vec::new(),
     })
 }
+/// Claims the inclusive UID range `[first, last]` inside a shared lock file
+/// using a Linux Open File Description (OFD) byte-range write lock so any two
+/// overlapping ranges — even with different `--run-uid-base` values — conflict
+/// cleanly and release automatically when the returned file handle drops.
+fn lock_run_uid_range(path: &Path, first: u32, last: u32) -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    if last < first {
+        return Err(Error::invalid("invalid run uid range"));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        // Linux F_OFD_SETLK (37) binds the byte-range lock to this open file
+        // description rather than the process, so overlapping claims both across
+        // processes and within one process fail with EAGAIN/EACCES.
+        const F_OFD_SETLK: libc::c_int = 37;
+        let lock = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: i64::from(first),
+            l_len: i64::from(last) - i64::from(first) + 1,
+            l_pid: 0,
+        };
+        if unsafe { libc::fcntl(file.as_raw_fd(), F_OFD_SETLK, &lock) } != 0 {
+            return Err(Error::invalid(
+                "another node on this host already claims an overlapping run uid range",
+            ));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::invalid(
+                "another node on this host already claims an overlapping run uid range",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 impl Node {
     /// A node over `root` with no runtime, for tests of its caches and
     /// admission.
@@ -786,11 +844,11 @@ impl Node {
             }
         }
         if unsafe { libc::geteuid() } == 0 {
-            self.run_uid_lock = Some(
-                flock(Path::new(&format!("/run/fenders-run-uids-{base}.lock"))).map_err(|_| {
-                    Error::invalid("another node on this host runs from the same --run-uid-base")
-                })?,
-            );
+            self.run_uid_lock = Some(lock_run_uid_range(
+                Path::new("/run/fenders-run-uids.lock"),
+                compiler_uid,
+                last,
+            )?);
         }
         self.run_uid_base = base;
         self.compiler_uid = compiler_uid;
@@ -1473,5 +1531,21 @@ mod destination_tests {
         ] {
             assert!(super::normalize_origin(&json!(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn run_uid_range_lock_rejects_overlapping_bases_and_allows_disjoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("fenders-run-uids.lock");
+        let first = super::lock_run_uid_range(&lock_path, 599_999, 600_255).unwrap();
+        // Different base whose span overlaps [599_999..=600_255] must fail.
+        assert!(super::lock_run_uid_range(&lock_path, 600_100, 600_355).is_err());
+        // Adjacent disjoint range must succeed.
+        let second = super::lock_run_uid_range(&lock_path, 600_256, 600_512).unwrap();
+        drop(first);
+        // Once released, the first range can be claimed again.
+        let _reclaimed = super::lock_run_uid_range(&lock_path, 599_999, 600_255).unwrap();
+        drop(second);
     }
 }

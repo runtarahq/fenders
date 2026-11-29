@@ -9,7 +9,7 @@ use clap::Parser;
 use fenders_node::{agent::Agent, core::Node};
 use fenders_node_protocol::{
     error::{Error, Result},
-    transport::{Client, PeerIdentity, serve_tls_until, server_config},
+    transport::{Client, PeerIdentity, PeerKey, serve_tls_until, server_config},
 };
 use serde_json::Value;
 use std::{
@@ -468,14 +468,22 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
+fn maintenance_peer_matches(
+    cert: Option<&str>,
+    key: Option<&str>,
+    pin: &str,
+) -> bool {
+    cert == Some(pin) || key == Some(pin)
+}
+
 async fn rpc(State((agent, pin)): State<(Arc<Agent>, String)>, req: Request) -> Result<Response> {
     let (parts, body) = req.into_parts();
-    if parts
+    let cert = parts
         .extensions
         .get::<PeerIdentity>()
-        .and_then(|p| p.0.as_deref())
-        != Some(pin.as_str())
-    {
+        .and_then(|p| p.0.as_deref());
+    let key = parts.extensions.get::<PeerKey>().and_then(|p| p.0.as_deref());
+    if !maintenance_peer_matches(cert, key, pin.as_str()) {
         return Err(Error::new(
             StatusCode::FORBIDDEN,
             "control-plane identity required",
@@ -558,6 +566,22 @@ mod quota_args_tests {
         assert_eq!(parsed.state_project_id, Some(123));
         assert_eq!(parsed.state_quota_mib, Some(4096));
         assert_eq!(parsed.state_quota_inodes, Some(100000));
+    }
+
+    #[test]
+    fn maintenance_rpc_accepts_cert_pin_or_spki_key_pin() {
+        assert!(maintenance_peer_matches(Some("cert-pin"), None, "cert-pin"));
+        assert!(maintenance_peer_matches(
+            Some("other-cert"),
+            Some("key-pin"),
+            "key-pin"
+        ));
+        assert!(!maintenance_peer_matches(
+            Some("other-cert"),
+            Some("other-key"),
+            "key-pin"
+        ));
+        assert!(!maintenance_peer_matches(None, None, "key-pin"));
     }
 
     #[test]

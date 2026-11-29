@@ -276,6 +276,15 @@ fn run_limits(host_memory_mib: i64, cpu_percent: i64) -> [(&'static str, String)
     ]
 }
 
+/// Wipes a secret-bearing buffer with volatile writes so the compiler cannot
+/// elide the clear before deallocation.
+fn zeroize(bytes: &mut [u8]) {
+    for byte in bytes {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// The SHA-256 of the compiled component in artifact directory `artifact`,
 /// as its `artifact.json` recorded it.
 fn compiled_digest(artifact: &Path) -> Option<String> {
@@ -336,7 +345,8 @@ fn link_address(id: &str) -> std::io::Result<SocketAddr> {
 }
 
 /// Whether the process listening at the other end of `stream` is in run
-/// cgroup `cgroup` (or its `shim` or `vm` leaf): the run's own shim.
+/// cgroup `cgroup` (or its `shim` leaf): the run's own shim, never the guest's
+/// `vm` leaf.
 ///
 /// An abstract socket name has no owner: any process in the node's network
 /// namespace may bind one. Only the node puts a process in a run's cgroup,
@@ -344,7 +354,7 @@ fn link_address(id: &str) -> std::io::Result<SocketAddr> {
 fn peer_in_cgroup(stream: &UnixStream, cgroup: &Path) -> bool {
     peer_pid(stream).is_some_and(|pid| {
         let pid = pid.to_string();
-        [cgroup.to_path_buf(), cgroup.join("shim"), cgroup.join("vm")]
+        [cgroup.to_path_buf(), cgroup.join("shim")]
             .iter()
             .filter_map(|group| fs::read_to_string(group.join("cgroup.procs")).ok())
             .any(|procs| procs.lines().any(|line| line == pid))
@@ -655,8 +665,9 @@ impl Node {
             });
             let mut line = serde_json::to_vec(&claim).map_err(|_| Error::internal())?;
             line.push(b'\n');
-            warm.stdin.write_all(&line)?;
-            line.fill(0);
+            let wrote = warm.stdin.write_all(&line);
+            zeroize(&mut line);
+            wrote?;
             Ok(())
         })();
         if let Err(error) = claimed {
@@ -708,9 +719,9 @@ impl Node {
             let mut spec = serde_json::Map::new();
             spec.insert("protocol".into(), json!(1));
             spec.insert("warm".into(), json!(true));
-            self.machine(&mut spec, uid, guest, artifact);
-            let started = serde_json::to_vec(&Value::Object(spec))
-                .map_err(|_| Error::internal())
+            let started = self
+                .machine(&mut spec, uid, guest, artifact)
+                .and_then(|()| serde_json::to_vec(&Value::Object(spec)).map_err(|_| Error::internal()))
                 .and_then(|mut line| {
                     line.push(b'\n');
                     let serving = Arc::new(Mutex::new(None));
@@ -728,7 +739,7 @@ impl Node {
                             true,
                         )
                         .map(|stdin| (stdin, serving, signalled));
-                    line.fill(0);
+                    zeroize(&mut line);
                     out
                 });
             let Ok(mut warm) = lock(&self.warm) else {
@@ -957,17 +968,28 @@ impl Node {
             "launcher".into(),
             json!({"id": id, "key": key, "uid": unsafe { libc::geteuid() }}),
         );
-        self.machine(&mut spec, uid, guest, artifact);
-        let spec = serde_json::to_vec(&Value::Object(spec)).map_err(|_| Error::internal())?;
+        if let Err(error) = self.machine(&mut spec, uid, guest, artifact) {
+            lock(&self.runs)?.remove(id);
+            return Err(error);
+        }
+        let mut spec = match serde_json::to_vec(&Value::Object(spec)) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                lock(&self.runs)?.remove(id);
+                return Err(Error::internal());
+            }
+        };
         let serving = Arc::new(Mutex::new(Some(id.to_owned())));
-        if let Err(error) = self.spawn_shim(
+        let spawned = self.spawn_shim(
             id,
             guest,
             &[],
             &spec,
             ShimPipe { serving, signalled },
             false,
-        ) {
+        );
+        zeroize(&mut spec);
+        if let Err(error) = spawned {
             lock(&self.runs)?.remove(id);
             return Err(error);
         }
@@ -982,15 +1004,18 @@ impl Node {
         uid: u32,
         guest: &Value,
         artifact: &Path,
-    ) {
+    ) -> Result<()> {
         // The digest recorded when the component was compiled: the shim
         // checks what it opens against it, so that what the guest loads as
         // native code is what the compiler wrote, not only what the cache's
-        // file permissions kept.
-        let mut component = json!({"component": artifact.join("component.cwasm")});
-        if let Some(digest) = compiled_digest(artifact) {
-            component["component_sha256"] = json!(digest);
-        }
+        // file permissions kept. Fail closed if the recorded digest is absent
+        // or malformed.
+        let digest = compiled_digest(artifact)
+            .ok_or_else(|| Error::invalid("compiled component digest missing"))?;
+        let component = json!({
+            "component": artifact.join("component.cwasm"),
+            "component_sha256": digest,
+        });
         spec.insert("artifact".into(), component);
         spec.insert("runtime".into(), json!({"dir": self.build}));
         spec.insert("uid".into(), json!(uid));
@@ -1002,6 +1027,7 @@ impl Node {
             spec.insert("share_core".into(), json!(true));
         }
         spec.insert("guest".into(), guest.clone());
+        Ok(())
     }
 
     /// Starts a shim in cgroup `name` with `args`, writing `input` to its
@@ -1048,6 +1074,9 @@ impl Node {
                 std::ffi::CString::new(cgroup.join("cgroup.procs").as_os_str().as_encoded_bytes())
                     .map_err(|_| Error::internal())?;
             let mut command = Command::new(self.build.join("fenders-shim"));
+            if local_destinations() {
+                command.arg("--local-destinations");
+            }
             command
                 .args(args)
                 .env_clear()
@@ -1614,7 +1643,12 @@ mod tests {
         // It is in no cgroup of the run's: what a local process squatting
         // the name looks like to the node. Its answer is not the run's.
         assert!(ask(cgroup.path(), &id, "status").unwrap().is_none());
-        // The same answer from a member of the run's cgroup is.
+        // A process in the guest's `vm` leaf must not impersonate the shim.
+        std::fs::create_dir(cgroup.path().join("vm")).unwrap();
+        std::fs::write(cgroup.path().join("vm/cgroup.procs"), format!("{holder}\n")).unwrap();
+        assert!(ask(cgroup.path(), &id, "status").unwrap().is_none());
+        std::fs::write(cgroup.path().join("vm/cgroup.procs"), "").unwrap();
+        // The same answer from a member of the run's shim cgroup is.
         members(&format!("1\n{holder}\n"));
         let status = ask(cgroup.path(), &id, "status").unwrap().unwrap();
         assert_eq!(status["state"], "exited");

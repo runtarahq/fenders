@@ -620,6 +620,21 @@ fn seccomp_refusing(library: &Library) -> Result<()> {
                 &[compare(0, 4, 16, 0), compare(2, 1, 0, 0)],
                 refuse,
             )?;
+            // Never allow re-enabling dumpability after the shim dropped it.
+            rule(
+                "prctl",
+                &[
+                    compare(0, 4, libc::PR_SET_DUMPABLE as u64, 0),
+                    compare(1, 1, 0, 0),
+                ],
+                refuse,
+            )?;
+            // socketpair is only needed for AF_UNIX internal channels.
+            rule(
+                "socketpair",
+                &[compare(0, 1, libc::AF_UNIX as u64, 0)],
+                refuse,
+            )?;
             if load(context) != 0 {
                 return Err(Error::internal());
             }

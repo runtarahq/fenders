@@ -59,14 +59,35 @@ fn check(rc: libc::c_int, what: &str) -> Result<()> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Run,
+    Warm,
+    Vmm,
+}
+
+fn parse_cli(args: &[String]) -> std::result::Result<(Mode, bool), ()> {
+    let mut local_destinations = false;
+    let mut mode: Option<Mode> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--local-destinations" => local_destinations = true,
+            "warm" if mode.is_none() => mode = Some(Mode::Warm),
+            "vmm" if mode.is_none() => mode = Some(Mode::Vmm),
+            _ => return Err(()),
+        }
+    }
+    Ok((mode.unwrap_or(Mode::Run), local_destinations))
+}
+
 fn main() {
     unsafe {
         libc::umask(0o077);
     }
     fenders_node::log::init(fenders_node::log::Format::from_env());
-    let code = match std::env::args().nth(1).as_deref() {
-        // Internal: the fresh process that becomes the VMM.
-        Some("vmm") => match vmm() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match parse_cli(&args) {
+        Ok((Mode::Vmm, _)) => match vmm() {
             Ok(()) => unreachable!(),
             Err(error) => {
                 // With output captured, standard error here is the guest's: the
@@ -82,10 +103,20 @@ fn main() {
                 3
             }
         },
-        None => run(),
-        Some("warm") => warm(),
-        Some(_) => {
-            std::eprintln!("usage: fenders-shim [warm] < spec.json");
+        Ok((Mode::Run, local)) => {
+            if local {
+                fenders_node::core::set_local_destinations(true);
+            }
+            run()
+        }
+        Ok((Mode::Warm, local)) => {
+            if local {
+                fenders_node::core::set_local_destinations(true);
+            }
+            warm()
+        }
+        Err(()) => {
+            std::eprintln!("usage: fenders-shim [--local-destinations] [warm] < spec.json");
             2
         }
     };
@@ -2060,5 +2091,27 @@ mod tests {
             Some((600_000, 600_000))
         );
         assert_eq!(drop_ids_for(1000, None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn cli_parses_local_destinations_and_modes() {
+        let s = |list: &[&str]| list.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_cli(&s(&[])), Ok((Mode::Run, false)));
+        assert_eq!(
+            parse_cli(&s(&["--local-destinations"])),
+            Ok((Mode::Run, true))
+        );
+        assert_eq!(parse_cli(&s(&["warm"])), Ok((Mode::Warm, false)));
+        assert_eq!(
+            parse_cli(&s(&["--local-destinations", "warm"])),
+            Ok((Mode::Warm, true))
+        );
+        assert_eq!(
+            parse_cli(&s(&["warm", "--local-destinations"])),
+            Ok((Mode::Warm, true))
+        );
+        assert_eq!(parse_cli(&s(&["vmm"])), Ok((Mode::Vmm, false)));
+        assert!(parse_cli(&s(&["warm", "vmm"])).is_err());
+        assert!(parse_cli(&s(&["--unknown"])).is_err());
     }
 }

@@ -76,7 +76,10 @@ async fn handle(State(api): State<Api>, req: Request) -> Result<Response> {
     }
     if path == ["v1", "instances"] {
         if method == "GET" {
-            return Ok(Json(json!({"instances":node.list()?})).into_response());
+            let instances = tokio::task::spawn_blocking(move || node.list())
+                .await
+                .map_err(|_| Error::internal())??;
+            return Ok(Json(json!({"instances":instances})).into_response());
         }
         if method == "POST" {
             let value = serde_json::from_slice(&read(body, 16384).await?)
@@ -96,12 +99,19 @@ async fn handle(State(api): State<Api>, req: Request) -> Result<Response> {
     if path.len() >= 3 && path[..2] == ["v1", "instances"] {
         let id = path[2];
         fenders_node_protocol::model::identity(id)?;
+        let id = id.to_owned();
         if path.len() == 3 && method == "GET" {
-            return Ok(Json(node.status(id)?).into_response());
+            let v = tokio::task::spawn_blocking(move || node.status(&id))
+                .await
+                .map_err(|_| Error::internal())??;
+            return Ok(Json(v).into_response());
         }
         if path.len() == 4 && method == "POST" && path[3] == "stop" {
             read(body, 0).await?;
-            return Ok(Json(node.action(id, "stop")?).into_response());
+            let v = tokio::task::spawn_blocking(move || node.action(&id, "stop"))
+                .await
+                .map_err(|_| Error::internal())??;
+            return Ok(Json(v).into_response());
         }
     }
     Err(Error::missing())
