@@ -48,7 +48,11 @@ fn inherit(file: &File) -> Result<RawFd> {
 fn close_others(kept: &[RawFd]) -> Result<()> {
     for entry in fs::read_dir("/proc/self/fd")? {
         let Ok(entry) = entry else { continue };
-        let Some(fd) = entry.file_name().to_str().and_then(|s| s.parse::<RawFd>().ok()) else {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<RawFd>().ok())
+        else {
             continue;
         };
         if fd > 2 && !kept.contains(&fd) {
@@ -171,7 +175,14 @@ pub fn compile(args: &[String]) -> Result<()> {
         return Err(Error::internal());
     }
     close_others(&kept)?;
-    confinement::apply_fds("compiler", Path::new(&args[1]), &fd_rules, &[], false, false)?;
+    confinement::apply_fds(
+        "compiler",
+        Path::new(&args[1]),
+        &fd_rules,
+        &[],
+        false,
+        false,
+    )?;
 
     let mut command = Command::new(&args[1]);
     command
@@ -186,6 +197,12 @@ pub fn compile(args: &[String]) -> Result<()> {
         }
     }
     let error = command.exec();
-    drop((input_file, output_file, inspection_file, cache_dir, cache_records));
+    drop((
+        input_file,
+        output_file,
+        inspection_file,
+        cache_dir,
+        cache_records,
+    ));
     Err(error.into())
 }

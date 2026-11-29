@@ -86,11 +86,15 @@ async fn private_origin_roots_are_isolated_and_public_trust_is_preserved() {
     // Uppercase hostnames and leading-zero ports must still match their private pin
     // rather than falling back to public WebPKI roots.
     assert_eq!(
-        service_root_store(&policy, "PRIVATE.TEST:9443").unwrap().len(),
+        service_root_store(&policy, "PRIVATE.TEST:9443")
+            .unwrap()
+            .len(),
         1
     );
     assert_eq!(
-        service_root_store(&policy, "private.test:09443").unwrap().len(),
+        service_root_store(&policy, "private.test:09443")
+            .unwrap()
+            .len(),
         1
     );
     assert!(handshake(&b, &policy, "PRIVATE.TEST:9443", "private.test").await);

@@ -721,7 +721,9 @@ impl Node {
             spec.insert("warm".into(), json!(true));
             let started = self
                 .machine(&mut spec, uid, guest, artifact)
-                .and_then(|()| serde_json::to_vec(&Value::Object(spec)).map_err(|_| Error::internal()))
+                .and_then(|()| {
+                    serde_json::to_vec(&Value::Object(spec)).map_err(|_| Error::internal())
+                })
                 .and_then(|mut line| {
                     line.push(b'\n');
                     let serving = Arc::new(Mutex::new(None));

@@ -276,35 +276,44 @@ mod tests {
     }
     #[test]
     fn exact_environment_limit_includes_internal_policy_and_terminators() {
-        let mut source = json!({"artifact":"a".repeat(64),"env":{},"http_allow":(0..20).map(|i|format!("https://{}.h{i}.test:8443", "x".repeat(60))).collect::<Vec<_>>(),"tcp_allow":(1..=32).map(|i|format!("10.50.0.{i}:5432")).collect::<Vec<_>>()});
-        let initial = encode(&validate_spec(&source).unwrap()).unwrap();
-        let mut remaining = fenders_service_trust::MAX_GUEST_ENV_BYTES - initial.len();
-        let env = source["env"].as_object_mut().unwrap();
-        let mut idx = 0usize;
-        while remaining > 0 {
-            let key = format!("PAD_{idx:02}");
-            let overhead = key.len() + 2; // '=' + NUL
-            if remaining <= overhead {
-                // Trim the last pad slightly so this final key lands exactly on the byte ceiling.
-                let prev_key = format!("PAD_{:02}", idx - 1);
-                let prev = env[&prev_key].as_str().unwrap().len();
-                let need = overhead + 1 - remaining;
-                env.insert(prev_key, json!("x".repeat(prev - need)));
-                remaining += need;
+        let hex = ca();
+        let origins: Vec<String> = (0..32)
+            .map(|i| {
+                format!(
+                    "https://{}.{}.{}.h{i:02}.test:8443",
+                    "x".repeat(60),
+                    "y".repeat(60),
+                    "z".repeat(60)
+                )
+            })
+            .collect();
+        let mut trust = serde_json::Map::new();
+        let mut trust_len = 0usize;
+        for origin in &origins {
+            let entry = origin.len() + 1 + hex.len() + usize::from(!trust.is_empty());
+            if trust_len + entry > fenders_service_trust::MAX_POLICY_BYTES {
+                break;
             }
-            let value_len = (remaining - overhead).min(1024);
-            env.insert(key, json!("x".repeat(value_len)));
-            remaining -= overhead + value_len;
-            idx += 1;
+            trust.insert(origin.clone(), json!(hex));
+            trust_len += entry;
         }
+        let mut source = json!({
+            "artifact": "a".repeat(64),
+            "env": {"PADDING": ""},
+            "http_allow": origins,
+            "http_trust": trust,
+            "tcp_allow": (1..=32).map(|i| format!("10.50.0.{i}:5432")).collect::<Vec<_>>()
+        });
+        let initial = encode(&validate_spec(&source).unwrap()).unwrap();
+        let remaining = fenders_service_trust::MAX_GUEST_ENV_BYTES - initial.len();
+        assert!(remaining < 1900, "remaining={remaining}");
+        source["env"]["PADDING"] = json!("x".repeat(remaining));
         let spec = validate_spec(&source).unwrap();
         assert_eq!(
             encode(&spec).unwrap().len(),
             fenders_service_trust::MAX_GUEST_ENV_BYTES
         );
-        let last_key = format!("PAD_{:02}", idx - 1);
-        let last_len = source["env"][&last_key].as_str().unwrap().len();
-        source["env"][&last_key] = json!("x".repeat(last_len + 1));
+        source["env"]["PADDING"] = json!("x".repeat(remaining + 1));
         assert!(validate_spec(&source).is_err());
         let empty = validate_spec(&json!({"artifact":"a".repeat(64)})).unwrap();
         assert!(

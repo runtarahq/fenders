@@ -1182,9 +1182,7 @@ impl Agent {
                 .iter()
                 .filter_map(Value::as_str)
                 .filter(|d| {
-                    d.len() == 64
-                        && d.bytes()
-                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 })
                 .map(|d| (d.to_owned(), scopes[d].as_str().map(str::to_owned)))
                 .collect();

@@ -1560,14 +1560,19 @@ impl Control {
                     return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
                 if line.last() != Some(&b'\n') {
-                    // Drain the rest of the oversized line (bounded) so the
-                    // next command's reply stays framed.
+                    // Drain the rest of the oversized line (bounded in bytes and
+                    // time) so a terminated oversized reply leaves the next
+                    // command framed, while an unterminated flood still fails
+                    // promptly as too long.
                     let mut discard = Vec::new();
-                    let _ = (&mut *socket)
-                        .take(1024 * 1024)
-                        .read_until(b'\n', &mut discard)
-                        .await;
-                    if *owed > 0 {
+                    let drained = tokio::time::timeout(
+                        Duration::from_millis(50),
+                        (&mut *socket)
+                            .take(1024 * 1024)
+                            .read_until(b'\n', &mut discard),
+                    )
+                    .await;
+                    if *owed > 0 && matches!(drained, Ok(Ok(_)) if discard.last() == Some(&b'\n')) {
                         *owed -= 1;
                         continue;
                     }
@@ -2058,13 +2063,20 @@ mod tests {
     async fn control_drains_oversized_reply_so_next_command_stays_framed() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let (shim, launcher) = tokio::net::UnixStream::pair().unwrap();
-        let control = Control::new(shim);
+        let control = Control {
+            socket: tokio::sync::Mutex::new((tokio::io::BufReader::new(shim), 0)),
+            closing: std::sync::atomic::AtomicBool::new(false),
+        };
         let server = tokio::spawn(async move {
             let mut reader = tokio::io::BufReader::new(launcher);
             let mut cmd = String::new();
             reader.read_line(&mut cmd).await.unwrap();
             let oversized = format!("{}\n", "x".repeat(MAX_LAUNCHER_LINE + 64));
-            reader.get_mut().write_all(oversized.as_bytes()).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(oversized.as_bytes())
+                .await
+                .unwrap();
             cmd.clear();
             reader.read_line(&mut cmd).await.unwrap();
             reader

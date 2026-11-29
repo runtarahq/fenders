@@ -71,7 +71,10 @@ fn readable_by_compiler(path: &Path, gid: Option<u32>, dir: bool) -> Result<()> 
     };
     use std::os::unix::fs::PermissionsExt;
     std::os::unix::fs::chown(path, None, Some(gid))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(if dir { 0o750 } else { 0o640 }))?;
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(if dir { 0o750 } else { 0o640 }),
+    )?;
     Ok(())
 }
 
@@ -362,15 +365,24 @@ mod tests {
             entries: MERGE_ENTRIES,
             bytes: 3 * 4096,
         };
-        assert_eq!(store_records(&store, &records, &mut merge, None).unwrap(), 3);
+        assert_eq!(
+            store_records(&store, &records, &mut merge, None).unwrap(),
+            3
+        );
         let mut merge = Merge {
             entries: 2,
             bytes: MERGE_BYTES,
         };
-        assert_eq!(store_records(&store, &records, &mut merge, None).unwrap(), 2);
+        assert_eq!(
+            store_records(&store, &records, &mut merge, None).unwrap(),
+            2
+        );
         // What is stored already costs nothing.
         assert_eq!(merge.entries, 0);
-        assert_eq!(store_records(&store, &records, &mut merge, None).unwrap(), 0);
+        assert_eq!(
+            store_records(&store, &records, &mut merge, None).unwrap(),
+            0
+        );
     }
     #[test]
     fn max_length_keys_store_under_name_max_filenames() {

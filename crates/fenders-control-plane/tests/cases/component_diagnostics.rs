@@ -101,53 +101,46 @@ async fn rejection_categories_are_durable_scoped_and_generation_fenced() {
 
 #[tokio::test]
 async fn transient_compiler_failures_stop_retrying_at_attempt_limit() {
-    let l = Lab::start().await;
-    l.heartbeat(&l.node, &l.boot, json!([])).await;
-    let uploaded = l
-        .store
-        .upload_artifact(
-            &l.owner,
-            &l.tenant,
-            &l.project,
-            b"\0asm\x0d\0\x01\0bomb",
-            "bomb-key",
-        )
-        .await
-        .unwrap();
-    let artifact = s(&uploaded["id"]).to_owned();
+    let l = Lab::new().await;
+    let node = l.node("compiler").await;
+    let node_id = s(&node["id"]);
+    let artifact = l.artifact.clone();
     for attempt in 1..=fenders_control_plane::artifacts::MAX_VALIDATION_ATTEMPTS {
         let claimed = l
             .store
-            .claim_component(&l.node, json!({"boot_id": l.boot}))
+            .claim_component(node_id, json!({"boot_id": "test-boot"}))
             .await
             .unwrap();
         assert_eq!(claimed["job"]["artifact_id"], artifact, "attempt {attempt}");
-        let generation = claimed["job"]["generation"].as_i64().unwrap();
+        let generation = n(&claimed["job"]["generation"]);
         l.store
             .component_result(
-                &l.node,
+                node_id,
                 &artifact,
                 generation,
-                json!({"boot_id": l.boot, "error": "compiler-unavailable"}),
+                json!({"boot_id": "test-boot", "error": "compiler-unavailable"}),
             )
             .await
             .unwrap();
-        sqlx::query("UPDATE artifact_validations SET available_at=now()-interval '1 second' WHERE artifact_id=$1")
-            .bind(&artifact)
-            .execute(&l.pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE artifact_validations SET available_at=now()-interval '1 second' WHERE artifact_id=$1",
+        )
+        .bind(&artifact)
+        .execute(&l.store.pool)
+        .await
+        .unwrap();
     }
+    let (viewer, _) = l.credential("viewer", Some(&l.project)).await;
     let inspection = l
         .store
-        .artifact_inspection(&l.owner, &l.tenant, &l.project, &artifact)
+        .artifact_inspection(&viewer, &l.tenant, &l.project, &artifact)
         .await
         .unwrap();
     assert_eq!(inspection["state"], "rejected");
     assert_eq!(inspection["error"], "component-not-accepted");
     let next = l
         .store
-        .claim_component(&l.node, json!({"boot_id": l.boot}))
+        .claim_component(node_id, json!({"boot_id": "test-boot"}))
         .await
         .unwrap();
     assert!(next["job"].is_null());

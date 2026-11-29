@@ -187,7 +187,7 @@ impl Store {
         let backoff_seconds = 30i64
             .saturating_mul(1i64 << (n(&row["attempts"]).saturating_sub(1).clamp(0, 5) as u32))
             .min(960);
-        exec(&mut tx, "UPDATE artifact_validations SET state=$1,inspection=$2::jsonb,error=$3,lease_until=NULL,available_at=now()+make_interval(secs=>$4::double precision),updated=now() WHERE artifact_id=$5", args![state,value["inspection"],error_value,backoff_seconds as f64,artifact]).await?;
+        exec(&mut tx, "UPDATE artifact_validations SET state=$1,inspection=$2::jsonb,error=$3,lease_until=NULL,available_at=now()+make_interval(secs=>$4::bigint),updated=now() WHERE artifact_id=$5", args![state,value["inspection"],error_value,backoff_seconds,artifact]).await?;
         Self::audit_system(
             &mut tx,
             node,

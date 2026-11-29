@@ -80,7 +80,8 @@ mod tests {
         );
         // Standard RSA-2048/4096 CA certificates (~1.2–2 KiB DER, 2400–4000 hex chars) fit cleanly.
         let rsa_hex = "ab".repeat(1800);
-        let parsed = parse(&format!("https://ca.internal:443={rsa_hex}")).unwrap();
+        let rsa_policy = format!("https://ca.internal:443={rsa_hex}");
+        let parsed = parse(&rsa_policy).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].1.len(), 1800);
     }

@@ -825,9 +825,12 @@ impl Node {
     /// signal each other.
     pub fn with_run_uids(mut self, base: u32) -> Result<Self> {
         let last = run_uid_span(base, self.max_instances)?;
-        let compiler_uid = base.checked_sub(1).filter(|&u| u >= 65_536).ok_or_else(|| {
-            Error::invalid("run uid base leaves no unprivileged uid for the compiler")
-        })?;
+        let compiler_uid = base
+            .checked_sub(1)
+            .filter(|&u| u >= 65_536)
+            .ok_or_else(|| {
+                Error::invalid("run uid base leaves no unprivileged uid for the compiler")
+            })?;
         for (file, ranged) in [
             ("/etc/passwd", false),
             ("/etc/group", false),
@@ -1205,7 +1208,10 @@ mod tests {
         let node = Node::for_tests(dir.path()).with_run_uids(700_000).unwrap();
         assert!(node.with_compiler_uid(700_000).is_err());
         let node = Node::for_tests(dir.path()).with_run_uids(700_000).unwrap();
-        assert_eq!(node.with_compiler_uid(750_000).unwrap().compiler_uid, 750_000);
+        assert_eq!(
+            node.with_compiler_uid(750_000).unwrap().compiler_uid,
+            750_000
+        );
     }
 
     #[test]

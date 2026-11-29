@@ -279,20 +279,20 @@ fn entry() -> Result<()> {
         node = node.with_compiler_uid(uid)?;
     }
     let mut node = node
-    .with_memory_mib(args.memory_mib)
-    .with_local_destinations(args.local_destinations)
-    .with_shared_cores(args.share_cores)
-    .with_warm_runs(args.warm_runs)?
-    .with_egress_budget(args.egress_budget)
-    .with_compiler_limits(fenders_node::core::CompilerLimits {
-        memory_mib: args.compiler_memory_mib,
-        cpu_percent: args.compiler_cpu_percent,
-        cpu_seconds: args.compiler_cpu_seconds,
-        wall_seconds: args.compiler_wall_seconds,
-    })?
-    .with_max_upload_mib(args.max_upload_mib)?
-    .with_artifact_cache_mib(args.artifact_cache_mib)?
-    .with_compile_cache_mib(args.compile_cache_mib)?;
+        .with_memory_mib(args.memory_mib)
+        .with_local_destinations(args.local_destinations)
+        .with_shared_cores(args.share_cores)
+        .with_warm_runs(args.warm_runs)?
+        .with_egress_budget(args.egress_budget)
+        .with_compiler_limits(fenders_node::core::CompilerLimits {
+            memory_mib: args.compiler_memory_mib,
+            cpu_percent: args.compiler_cpu_percent,
+            cpu_seconds: args.compiler_cpu_seconds,
+            wall_seconds: args.compiler_wall_seconds,
+        })?
+        .with_max_upload_mib(args.max_upload_mib)?
+        .with_artifact_cache_mib(args.artifact_cache_mib)?
+        .with_compile_cache_mib(args.compile_cache_mib)?;
     if let Some(quota) = quota {
         node = node.with_state_quota(quota)?;
     }
@@ -468,11 +468,7 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
-fn maintenance_peer_matches(
-    cert: Option<&str>,
-    key: Option<&str>,
-    pin: &str,
-) -> bool {
+fn maintenance_peer_matches(cert: Option<&str>, key: Option<&str>, pin: &str) -> bool {
     cert == Some(pin) || key == Some(pin)
 }
 
@@ -482,7 +478,10 @@ async fn rpc(State((agent, pin)): State<(Arc<Agent>, String)>, req: Request) -> 
         .extensions
         .get::<PeerIdentity>()
         .and_then(|p| p.0.as_deref());
-    let key = parts.extensions.get::<PeerKey>().and_then(|p| p.0.as_deref());
+    let key = parts
+        .extensions
+        .get::<PeerKey>()
+        .and_then(|p| p.0.as_deref());
     if !maintenance_peer_matches(cert, key, pin.as_str()) {
         return Err(Error::new(
             StatusCode::FORBIDDEN,
