@@ -213,7 +213,10 @@ static void resolver_only(void) {
         guest_close((uint64_t)guest);
     }
     close(resolver);close(other);memset(&dns_server,0,sizeof(dns_server));
-    puts("PASS a datagram socket, bound or sending, hears only the resolver");
+    int no_dns=guest_network_fd(socket(AF_INET,SOCK_DGRAM,0),SOCK_DGRAM);assert(no_dns>=3);
+    assert(network_resolver_only((uint64_t)no_dns)==-EACCES);release_calls();
+    guest_close((uint64_t)no_dns);
+    puts("PASS a datagram socket, bound or sending, hears only the resolver and is refused without one");
 }
 // Sockets and connections are made no faster than the run's rate.
 static void open_rate(void) {

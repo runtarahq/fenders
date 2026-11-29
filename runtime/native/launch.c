@@ -442,6 +442,7 @@ static long syscall_guest_inner(int cpu,struct kvm_regs *r) {
     case 41:
         if(a!=AF_INET || (b&~(SOCK_CLOEXEC|SOCK_NONBLOCK|0xf)))return -EAFNOSUPPORT;
         if(!(((b&0xf)==SOCK_STREAM && (!c || c==IPPROTO_TCP)) || ((b&0xf)==SOCK_DGRAM && (!c || c==IPPROTO_UDP))))return -EAFNOSUPPORT;
+        if((b&0xf)==SOCK_DGRAM && dns_server.sin_addr.s_addr==INADDR_ANY)return -EACCES;
         if(!network_open_admitted())return -EAGAIN;
         return guest_network_fd(socket(a,b,c),b&0xf);
     case 42: {
@@ -467,7 +468,7 @@ static long syscall_guest_inner(int cpu,struct kvm_regs *r) {
         if(c!=sizeof(struct sockaddr_in))return -EINVAL;
         struct sockaddr_in addr;memcpy(&addr,ptr(b,c),c);int type;socklen_t size=sizeof(type);
         if(getsockopt(host_fd(a),SOL_SOCKET,SO_TYPE,&type,&size))return -errno;
-        if(type!=SOCK_DGRAM || addr.sin_family!=AF_INET || addr.sin_addr.s_addr!=INADDR_ANY || addr.sin_port)return -EACCES;
+        if(type!=SOCK_DGRAM || dns_server.sin_addr.s_addr==INADDR_ANY || addr.sin_family!=AF_INET || addr.sin_addr.s_addr!=INADDR_ANY || addr.sin_port)return -EACCES;
         if(bind(host_fd(a),(void *)&addr,sizeof(addr)))return -errno;
         return network_resolver_only(a);
     }

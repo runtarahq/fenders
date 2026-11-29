@@ -157,15 +157,20 @@ static long network_connect(uint64_t guest,const struct sockaddr_in *address) {
 }
 // A datagram socket hears only the resolver: bound or about to send, it is
 // connected to it, and the host drops what any other source sends to its
-// port. Without a resolver there is nothing to hear and nothing is done.
+// port. Without a resolver, datagram bind/connect is refused.
 static long network_resolver_only(uint64_t guest) {
     struct descriptor *desc=lease_descriptor(guest);if(!desc)return -EBADF;
     pthread_mutex_lock(&fd_lock);
     struct network_connection *connection=desc->network;
-    int wanted=connection && connection->type==SOCK_DGRAM && !connection->assigned && dns_server.sin_addr.s_addr!=INADDR_ANY;
-    if(wanted){connection->peer=dns_server;connection->assigned=1;}
+    if(!connection || connection->revoked || connection->type!=SOCK_DGRAM || dns_server.sin_addr.s_addr==INADDR_ANY) {
+        pthread_mutex_unlock(&fd_lock);return -EACCES;
+    }
+    int wanted=!connection->assigned;
     pthread_mutex_unlock(&fd_lock);
-    return wanted?result(connect(desc->fd,(const void *)&dns_server,sizeof(dns_server))):0;
+    if(!wanted)return 0;
+    long rc=result(connect(desc->fd,(const void *)&dns_server,sizeof(dns_server)));
+    if(!rc){pthread_mutex_lock(&fd_lock);connection->peer=dns_server;connection->assigned=1;pthread_mutex_unlock(&fd_lock);}
+    return rc;
 }
 static long network_sendto(uint64_t guest,void *buffer,size_t size,int flags,const struct sockaddr_in *address) {
     struct descriptor *desc=lease_descriptor(guest);if(!desc)return -EBADF;
