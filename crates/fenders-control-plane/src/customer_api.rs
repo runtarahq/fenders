@@ -455,11 +455,11 @@ impl Store {
         if let Some(project) = &value.project_id {
             Self::project(&mut tx, p, tenant, project, false).await?;
         }
-        let request = json!({"kind":"api-key.create","value":value});
+        let request = json!({"kind":"api-key.create","tenant":tenant,"value":value});
         // The token is not kept, so a retry cannot be given it. It is told
         // so: the key it asked for exists and nobody holds it, to be revoked
         // by its id and issued again.
-        if let Some(mut row) = receipt(&mut tx, tenant, key, &request).await? {
+        if let Some(mut row) = operator_receipt(&mut tx, &p.id, key, &request).await? {
             row["token"] = Value::Null;
             row["replayed"] = json!(true);
             return Ok(row);
@@ -477,7 +477,7 @@ impl Store {
         let role = crate::model::Role::Key.as_str();
         let row: Value = sqlx::query_scalar("INSERT INTO credentials(id,token_hash,tenant_id,project_id,name,role,expires,api_permissions,created_by,prefix,label) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7::double precision),$8,$9,$10,$11) RETURNING jsonb_build_object('id',id,'name',name,'project_id',project_id,'permissions',api_permissions,'prefix',prefix,'expires',expires,'created',created,'created_by',created_by,'label',label)")
             .bind(&id).bind(digest(&secret)).bind(tenant).bind(&value.project_id).bind(&value.name).bind(role).bind(value.ttl_seconds as f64).bind(json!(value.permissions)).bind(&p.id).bind(prefix).bind(&value.label).fetch_one(&mut *tx).await?;
-        save_receipt(&mut tx, tenant, key, &request, &row).await?;
+        save_operator_receipt(&mut tx, &p.id, key, Some(tenant), &request, &row).await?;
         Self::audit(
             &mut tx,
             p,

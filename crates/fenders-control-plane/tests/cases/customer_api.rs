@@ -3984,3 +3984,62 @@ async fn pagination_before_cursors_never_leak_foreign_tenant_or_project_rows() {
     }
     l.finish().await;
 }
+
+#[tokio::test]
+async fn tenant_idempotency_key_cannot_block_operator_api_key_creation() {
+    let l = Lab::new().await;
+    let (_, initial) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        json!({"name":"tenant-writer","permissions":["read","secrets:write"],"ttl_seconds":3600}),
+        "setup-writer",
+    )
+    .await;
+    let tenant_token = s(&initial["token"]).to_owned();
+
+    // Tenant consumes Idempotency-Key "shared-key-1" in its own namespace.
+    let (st, _) = call(
+        &l,
+        &tenant_token,
+        "POST",
+        &format!("/v1/workspaces/{}/projects/{}/secrets", l.tenant, l.project),
+        json!({"name":"squat","value":"v"}),
+        "shared-key-1",
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Operator using the exact same Idempotency-Key "shared-key-1" to mint an
+    // API key for that workspace must succeed (separate operator receipt table)
+    // and replay cleanly on retry.
+    let body = json!({"name":"op-minted","permissions":["read"],"ttl_seconds":3600});
+    let (st1, first) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        body.clone(),
+        "shared-key-1",
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "{first}");
+    assert_eq!(first["replayed"], false);
+    assert!(first["token"].is_string());
+
+    let (st2, replay) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        body,
+        "shared-key-1",
+    )
+    .await;
+    assert_eq!(st2, StatusCode::CREATED, "{replay}");
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["replayed"], true);
+    assert!(replay["token"].is_null());
+    l.finish().await;
+}
