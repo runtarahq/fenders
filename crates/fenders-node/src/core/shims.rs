@@ -70,9 +70,12 @@ fn warm_fits(
 #[derive(Default)]
 pub(crate) struct WarmPool {
     shims: HashMap<String, Vec<Warm>>,
-    /// The uids and cgroups of warm shims still starting.
-    reserved: Vec<(u32, String)>,
+    /// The uids, cgroups and memory reservations of warm shims still starting.
+    reserved: Vec<(u32, String, i64)>,
     next: u64,
+    /// Incremented on every discard so shims mid-spawn during a discard are
+    /// dropped instead of surviving into the pool with stale secrets/grants.
+    epoch: u64,
 }
 
 impl WarmPool {
@@ -80,11 +83,22 @@ impl WarmPool {
         self.shims.values().map(Vec::len).sum::<usize>() + self.reserved.len()
     }
     fn memory_mib(&self) -> i64 {
-        self.shims
+        let ready: i64 = self
+            .shims
             .values()
             .flatten()
             .map(|warm| warm.memory_mib)
-            .sum()
+            .sum();
+        let starting: i64 = self.reserved.iter().map(|(_, _, mem)| *mem).sum();
+        ready + starting
+    }
+    /// Whether a warm shim started at `started_epoch` may still enter the pool.
+    fn accept_spawned(&self, started_epoch: u64) -> bool {
+        self.epoch == started_epoch
+    }
+    fn discard_all(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.shims.clear();
     }
     /// Drops the warm shim that has waited longest; false when none waits.
     /// Dropped, its standard input closes and it ends itself.
@@ -115,7 +129,9 @@ impl WarmPool {
         true
     }
     fn holds_uid(&self, uid: u32) -> bool {
-        self.reserved.iter().any(|(reserved, _)| *reserved == uid)
+        self.reserved
+            .iter()
+            .any(|(reserved, _, _)| *reserved == uid)
             || self.shims.values().flatten().any(|warm| warm.uid == uid)
     }
 }
@@ -654,7 +670,8 @@ impl Node {
     /// node's total). A shim that fails to start is not retried here.
     fn fill_warm(&self, pool: &str, guest: &Value, artifact: &Path) {
         loop {
-            let (name, uid) = {
+            let needed_memory = n(&guest["host_memory_mib"]) + RUN_OVERHEAD_MIB;
+            let (name, uid, started_epoch) = {
                 let Ok(table) = lock(&self.runs) else { return };
                 let Ok(uid) = self.free_uid(&table) else {
                     return;
@@ -673,7 +690,7 @@ impl Node {
                 if !warm_fits(
                     (runs, run_memory),
                     (warm.len(), warm.memory_mib()),
-                    n(&guest["host_memory_mib"]) + RUN_OVERHEAD_MIB,
+                    needed_memory,
                     (self.max_instances, self.memory_mib),
                 ) {
                     return;
@@ -681,8 +698,8 @@ impl Node {
                 warm.next += 1;
                 // Named for this agent: a previous one's may still be leaving.
                 let name = format!("{WARM_PREFIX}{}-{}", std::process::id(), warm.next);
-                warm.reserved.push((uid, name.clone()));
-                (name, uid)
+                warm.reserved.push((uid, name.clone(), needed_memory));
+                (name, uid, warm.epoch)
             };
             let mut spec = serde_json::Map::new();
             spec.insert("protocol".into(), json!(1));
@@ -694,25 +711,35 @@ impl Node {
                     line.push(b'\n');
                     let serving = Arc::new(Mutex::new(None));
                     let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    self.spawn_shim(
-                        &name,
-                        guest,
-                        &["warm"],
-                        &line,
-                        ShimPipe {
-                            serving: serving.clone(),
-                            signalled: signalled.clone(),
-                        },
-                        true,
-                    )
-                    .map(|stdin| (stdin, serving, signalled))
+                    let out = self
+                        .spawn_shim(
+                            &name,
+                            guest,
+                            &["warm"],
+                            &line,
+                            ShimPipe {
+                                serving: serving.clone(),
+                                signalled: signalled.clone(),
+                            },
+                            true,
+                        )
+                        .map(|stdin| (stdin, serving, signalled));
+                    line.fill(0);
+                    out
                 });
             let Ok(mut warm) = lock(&self.warm) else {
                 return;
             };
-            warm.reserved.retain(|(reserved, _)| *reserved != uid);
+            warm.reserved.retain(|(reserved, _, _)| *reserved != uid);
             match started {
                 Ok((Some(stdin), serving, signalled)) => {
+                    if !warm.accept_spawned(started_epoch) {
+                        // A discard happened while this shim was starting: drop
+                        // stdin so the warm shim exits rather than surviving
+                        // with stale secrets or revoked connections.
+                        drop(stdin);
+                        return;
+                    }
                     warm.shims.entry(pool.to_owned()).or_default().push(Warm {
                         name,
                         uid,
@@ -721,7 +748,7 @@ impl Node {
                         serving,
                         signalled,
                         since: Instant::now(),
-                        memory_mib: n(&guest["host_memory_mib"]) + RUN_OVERHEAD_MIB,
+                        memory_mib: needed_memory,
                     })
                 }
                 Ok((None, _, _)) => return,
@@ -754,7 +781,7 @@ impl Node {
                 .values()
                 .flatten()
                 .map(|shim| shim.name.clone())
-                .chain(warm.reserved.iter().map(|(_, name)| name.clone()))
+                .chain(warm.reserved.iter().map(|(_, name, _)| name.clone()))
                 .collect()
         };
         for entry in fs::read_dir(&self.cgroup_root)? {
@@ -899,7 +926,7 @@ impl Node {
     /// have been taken back) and when a run needs their room.
     pub fn discard_warm(&self) {
         if let Ok(mut warm) = lock(&self.warm) {
-            warm.shims.clear();
+            warm.discard_all();
         }
     }
 
@@ -1350,7 +1377,12 @@ mod tests {
         assert_ne!(warm_key(a, &guest), warm_key(b, &guest));
         // A warm shim still starting holds its uid already.
         let mut pool = WarmPool::default();
-        pool.reserved.push((600_007, "warm-1-1".into()));
+        pool.reserved.push((600_007, "warm-1-1".into(), 88));
+        assert_eq!(pool.memory_mib(), 88);
+        let started = pool.epoch;
+        assert!(pool.accept_spawned(started));
+        pool.discard_all();
+        assert!(!pool.accept_spawned(started));
         assert!(pool.holds_uid(600_007));
         assert!(!pool.holds_uid(600_008));
         assert_eq!(pool.len(), 1);
