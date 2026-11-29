@@ -457,6 +457,8 @@ pub struct Node {
     runs: Mutex<std::collections::HashMap<String, shims::Run>>,
     /// The first of the uids runs drop to, one per live run.
     run_uid_base: u32,
+    /// Unprivileged uid/gid the confined compiler worker drops to when root.
+    compiler_uid: u32,
     /// Notified as a run the node started ends (its shim says so).
     endings: std::sync::Arc<tokio::sync::Notify>,
     /// Each live run's outbound totals, as its shim streams them.
@@ -618,6 +620,7 @@ impl Node {
             children: Mutex::new(vec![]),
             runs: Mutex::default(),
             run_uid_base: 600_000,
+            compiler_uid: 599_999,
             endings: Default::default(),
             meters: Default::default(),
             creating: Default::default(),
@@ -716,6 +719,7 @@ impl Node {
             children: Mutex::new(Vec::new()),
             runs: Mutex::default(),
             run_uid_base: 600_000,
+            compiler_uid: 599_999,
             endings: Default::default(),
             meters: Default::default(),
             creating: Default::default(),
@@ -763,13 +767,21 @@ impl Node {
     /// signal each other.
     pub fn with_run_uids(mut self, base: u32) -> Result<Self> {
         let last = run_uid_span(base, self.max_instances)?;
-        for (file, ranged) in [("/etc/passwd", false), ("/etc/subuid", true)] {
+        let compiler_uid = base.checked_sub(1).filter(|&u| u >= 65_536).ok_or_else(|| {
+            Error::invalid("run uid base leaves no unprivileged uid for the compiler")
+        })?;
+        for (file, ranged) in [
+            ("/etc/passwd", false),
+            ("/etc/group", false),
+            ("/etc/subuid", true),
+            ("/etc/subgid", true),
+        ] {
             let Ok(text) = fs::read_to_string(file) else {
                 continue;
             };
-            if uids_taken(&text, ranged, base, last) {
+            if uids_taken(&text, ranged, compiler_uid, last) {
                 return Err(Error::invalid(
-                    "run uids overlap an account or a subordinate uid range of this host: choose another --run-uid-base",
+                    "run or compiler uids overlap an account or a subordinate id range of this host: choose another --run-uid-base",
                 ));
             }
         }
@@ -781,6 +793,19 @@ impl Node {
             );
         }
         self.run_uid_base = base;
+        self.compiler_uid = compiler_uid;
+        Ok(self)
+    }
+    /// Sets an explicit unprivileged uid/gid for the confined compiler worker,
+    /// disjoint from root and this node's run uid span.
+    pub fn with_compiler_uid(mut self, uid: u32) -> Result<Self> {
+        let last = run_uid_span(self.run_uid_base, self.max_instances)?;
+        if uid == 0 || (self.run_uid_base..=last).contains(&uid) {
+            return Err(Error::invalid(
+                "compiler uid must be non-root and disjoint from the run uid range",
+            ));
+        }
+        self.compiler_uid = uid;
         Ok(self)
     }
     /// Keeps `runs` warm shims for each artifact and guest configuration a
@@ -920,6 +945,7 @@ impl Node {
             }
             let mut worker = Command::new(std::env::current_exe()?);
             worker.env_clear();
+            worker.env("FENDERS_COMPILER_UID", self.compiler_uid.to_string());
             if let Some(store) = &store {
                 worker.env("FENDERS_COMPILE_CACHE", store);
                 for (var, name) in compile_cache::RECORDS {
@@ -996,9 +1022,12 @@ impl Node {
             if let Some(store) = &store {
                 let mut merge = compile_cache::Merge::default();
                 for (_, name) in compile_cache::RECORDS {
-                    if let Err(e) =
-                        compile_cache::store_records(store, &stage.join(name), &mut merge)
-                    {
+                    if let Err(e) = compile_cache::store_records(
+                        store,
+                        &stage.join(name),
+                        &mut merge,
+                        Some(self.compiler_uid),
+                    ) {
                         tracing::warn!(error = %e.message, "compile cache not updated");
                     }
                 }
@@ -1111,6 +1140,14 @@ mod tests {
         assert_eq!(run_uid_span(700_000, 16).unwrap(), 700_049);
         assert!(run_uid_span(1000, 16).is_err());
         assert!(run_uid_span(u32::MAX - 10, 16).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::for_tests(dir.path()).with_run_uids(700_000).unwrap();
+        assert_eq!(node.compiler_uid, 699_999);
+        assert!(node.with_compiler_uid(0).is_err());
+        let node = Node::for_tests(dir.path()).with_run_uids(700_000).unwrap();
+        assert!(node.with_compiler_uid(700_000).is_err());
+        let node = Node::for_tests(dir.path()).with_run_uids(700_000).unwrap();
+        assert_eq!(node.with_compiler_uid(750_000).unwrap().compiler_uid, 750_000);
     }
 
     #[test]

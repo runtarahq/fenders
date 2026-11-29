@@ -32,6 +32,10 @@ struct Args {
     /// on one host need different bases.
     #[arg(long, default_value_t = 600_000)]
     run_uid_base: u32,
+    /// Dedicated unprivileged uid/gid for the confined compiler worker.
+    /// Defaults to `run_uid_base - 1`.
+    #[arg(long)]
+    compiler_uid: Option<u32>,
     /// Let runs be given destinations on this host and its link (loopback,
     /// link-local), which the node refuses otherwise. For a node whose runs
     /// are meant to reach services beside it, as a local environment's is.
@@ -267,7 +271,11 @@ fn entry() -> Result<()> {
         args.max_instances,
     )?
     .with_disk_free_mib(args.disk_free_mib)?
-    .with_run_uids(args.run_uid_base)?
+    .with_run_uids(args.run_uid_base)?;
+    if let Some(uid) = args.compiler_uid {
+        node = node.with_compiler_uid(uid)?;
+    }
+    let mut node = node
     .with_memory_mib(args.memory_mib)
     .with_local_destinations(args.local_destinations)
     .with_shared_cores(args.share_cores)

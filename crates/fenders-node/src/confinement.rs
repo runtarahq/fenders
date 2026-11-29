@@ -80,9 +80,14 @@ fn privileges() -> Result<()> {
 fn landlock(paths: &[(PathBuf, u64)], ports: &[u16]) -> Result<i64> {
     // Abstract Unix sockets and signals of other domains are both out of
     // reach.
-    landlock_scoped(paths, ports, 3)
+    landlock_scoped(paths, &[], ports, 3)
 }
-fn landlock_scoped(paths: &[(PathBuf, u64)], ports: &[u16], scoped: u64) -> Result<i64> {
+fn landlock_scoped(
+    paths: &[(PathBuf, u64)],
+    fd_rules: &[(i32, u64)],
+    ports: &[u16],
+    scoped: u64,
+) -> Result<i64> {
     let abi = abi()?;
     let attr = Ruleset {
         fs: (1 << 16) - 1,
@@ -109,6 +114,10 @@ fn landlock_scoped(paths: &[(PathBuf, u64)], ports: &[u16], scoped: u64) -> Resu
             access: *access,
             fd: opened,
         };
+        check(unsafe { libc::syscall(445, guard.0, 1, &rule, 0) })?;
+    }
+    for &(opened, access) in fd_rules {
+        let rule = PathRule { access, fd: opened };
         check(unsafe { libc::syscall(445, guard.0, 1, &rule, 0) })?;
     }
     for port in ports
@@ -490,6 +499,33 @@ pub fn apply(
 ///   runtime with TLS, and what that calls changes with its dependencies.
 ///
 /// Call it in the shim's single thread, before any other is started.
+pub fn apply_fds(
+    profile: &str,
+    binary: &Path,
+    fd_rules: &[(i32, u64)],
+    ports: &[u16],
+    dns: bool,
+    kvm: bool,
+) -> Result<i64> {
+    if !matches!(profile, "compiler" | "vmm") {
+        return Err(Error::invalid("invalid confinement profile"));
+    }
+    if std::fs::read_dir("/proc/self/task")?.count() != 1 {
+        return Err(Error::invalid(
+            "confinement requires a fresh single-threaded process",
+        ));
+    }
+    let mut paths = executable_paths(binary)?;
+    let library = unsafe { Library::new("libseccomp.so.2") }
+        .map_err(|_| Error::invalid("libseccomp is required"))?;
+    if kvm {
+        paths.push((PathBuf::from("/dev/kvm"), 4 | 2 | (1 << 15)));
+    }
+    privileges()?;
+    let abi = landlock_scoped(&paths, fd_rules, ports, 3)?;
+    seccomp(&library, profile, dns)?;
+    Ok(abi)
+}
 pub fn apply_shim(ports: &[u16]) -> Result<i64> {
     if std::fs::read_dir("/proc/self/task")?.count() != 1 {
         return Err(Error::invalid(
@@ -500,7 +536,7 @@ pub fn apply_shim(ports: &[u16]) -> Result<i64> {
         .map_err(|_| Error::invalid("libseccomp is required"))?;
     privileges()?;
     // READ_FILE and READ_DIR, everywhere; nothing else, anywhere.
-    let abi = landlock_scoped(&[(PathBuf::from("/"), 4 | 8)], ports, 1)?;
+    let abi = landlock_scoped(&[(PathBuf::from("/"), 4 | 8)], &[], ports, 1)?;
     seccomp_refusing(&library)?;
     Ok(abi)
 }
