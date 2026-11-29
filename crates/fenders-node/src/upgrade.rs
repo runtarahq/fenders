@@ -238,7 +238,7 @@ mod tests {
             }
             // Different retained/candidate bytes with the same supported ABI.
             for path in [&retained, &candidate] {
-                for name in ["runtime.elf", "launch", "compile", "agent"] {
+                for name in ["runtime.elf", "launch", "compile", "fenders-shim", "agent"] {
                     fs::write(path.join(name), format!("{} {name}", path.display())).unwrap();
                 }
             }

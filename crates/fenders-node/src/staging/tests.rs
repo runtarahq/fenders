@@ -77,7 +77,7 @@ fn publication_is_readonly_exact_and_idempotent_without_source_hardlinks() {
     assert!(receipt.created);
     assert_eq!(receipt.path.file_name().unwrap(), fixture.pin.as_str());
     assert_eq!(fs::metadata(&receipt.path).unwrap().mode() & 0o7777, 0o555);
-    assert_eq!(fs::read_dir(&receipt.path).unwrap().count(), 5);
+    assert_eq!(fs::read_dir(&receipt.path).unwrap().count(), 6);
     for name in COMPONENTS {
         let m = fs::metadata(receipt.path.join(name)).unwrap();
         assert_eq!(m.mode() & 0o7777, 0o555);
@@ -122,6 +122,8 @@ fn wrong_pins_tampering_links_and_unsupported_contracts_never_publish() {
     for fault in [
         "pin",
         "bytes",
+        "shim-bytes",
+        "shim-missing",
         "symlink",
         "manifest-symlink",
         "contract",
@@ -136,6 +138,8 @@ fn wrong_pins_tampering_links_and_unsupported_contracts_never_publish() {
         match fault {
             "pin" => fixture.pin = "0".repeat(64),
             "bytes" => fs::write(fixture.source.join("compile"), "tampered").unwrap(),
+            "shim-bytes" => fs::write(fixture.source.join("fenders-shim"), "tampered").unwrap(),
+            "shim-missing" => fs::remove_file(fixture.source.join("fenders-shim")).unwrap(),
             "symlink" => {
                 fs::remove_file(fixture.source.join("launch")).unwrap();
                 symlink(

@@ -44,7 +44,7 @@ impl Fixture {
         let legacy_pin = digest(&bytes);
         let path = self.args.releases.join(&legacy_pin);
         fs::create_dir(&path).unwrap();
-        for name in ["fenders-node", "compile", "launch", "runtime.elf"] {
+        for name in ["fenders-node", "fenders-shim", "compile", "launch", "runtime.elf"] {
             fs::copy(old.join(name), path.join(name)).unwrap();
             fs::set_permissions(path.join(name), fs::Permissions::from_mode(0o555)).unwrap();
         }
@@ -79,7 +79,7 @@ impl Fixture {
             CREATE TABLE log_retention_scan(singleton,after_id);
             CREATE TABLE egress_deliveries(execution_id,boot_id,generation,request,started_ns,reply,policy,outcome);"
         ).unwrap();
-        for name in ["fenders-node", "compile", "launch", "runtime.elf"] {
+        for name in ["fenders-node", "fenders-shim", "compile", "launch", "runtime.elf"] {
             fs::write(source.join(name), format!("fixture {name}")).unwrap();
         }
         let release = WorkerRelease::capture(&source, &source.join("fenders-node")).unwrap();

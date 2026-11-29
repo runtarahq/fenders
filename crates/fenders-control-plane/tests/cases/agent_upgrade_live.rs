@@ -289,7 +289,7 @@ async fn incoming(binary: &Path, build: &Path, output: &Path, name: &str) -> (Pa
     let directory = output.join(format!("incoming-{name}"));
     fs::create_dir(&directory).unwrap();
     fs::copy(binary, directory.join("fenders-node")).unwrap();
-    for file in ["compile", "launch", "runtime.elf"] {
+    for file in ["fenders-shim", "compile", "launch", "runtime.elf"] {
         fs::copy(build.join(file), directory.join(file)).unwrap();
     }
     let mut command = Command::new(binary);
@@ -325,7 +325,7 @@ async fn stage_release(
 }
 
 fn release_files(path: &Path) -> Value {
-    json!(["fenders-node","compile","launch","runtime.elf","worker-release.json"].map(|name| {
+    json!(["fenders-node","fenders-shim","compile","launch","runtime.elf","worker-release.json"].map(|name| {
         let file=path.join(name);let metadata=fs::symlink_metadata(&file).unwrap();
         assert!(metadata.is_file());
         json!({"name":name,"inode":metadata.ino(),"mode":metadata.mode() & 0o7777,"links":metadata.nlink(),
@@ -1283,7 +1283,7 @@ async fn agent_upgrade_and_rollback_preserve_vms_connections_and_http() {
             );
             assert_eq!(
                 fs::read_dir(&original_build).unwrap().count(),
-                5,
+                6,
                 "retained release contents changed"
             );
             staging.push(refused);
@@ -1291,6 +1291,7 @@ async fn agent_upgrade_and_rollback_preserve_vms_connections_and_http() {
             fs::create_dir(&bad).unwrap();
             for file in [
                 "fenders-node",
+                "fenders-shim",
                 "compile",
                 "launch",
                 "runtime.elf",
