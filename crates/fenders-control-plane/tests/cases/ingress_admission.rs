@@ -343,3 +343,67 @@ async fn gateway_rejects_smuggled_hosts_and_obfuscated_reserved_paths() {
     }
     l.finish().await;
 }
+
+#[tokio::test]
+async fn spoofed_websocket_upgrade_rejected_before_db_and_split_control_lists_open_sockets() {
+    let l = Lab::new().await;
+    let gateway = api::gateway(api::ApiState::new(l.store.clone(), "apps.test"));
+
+    // A spoofed `Upgrade: websocket` without valid WebSocket handshake headers
+    // must be rejected as 400 Bad Request before touching the database.
+    let resp = gateway
+        .oneshot(
+            Request::builder()
+                .uri("/ws")
+                .header("host", "nonexistent.apps.test")
+                .header("upgrade", "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Split-mode control plane (`Serves::Control`) reports live edge WebSockets
+    // from PostgreSQL (`app_http_runs` joined with active `gateway_sessions`).
+    let node = l.node("ws-worker").await;
+    let _ = node;
+    let route = l.web_app("wsapp", "apps.test").await;
+    let app_id = s(&route["app_id"]).to_owned();
+    sqlx::query("UPDATE apps SET configuration=configuration||'{\"websocket\":true}' WHERE id=$1")
+        .bind(&app_id)
+        .execute(&l.store.pool)
+        .await
+        .unwrap();
+    let edge = Store::from_pool(l.store.pool.clone(), l.root.path())
+        .unwrap()
+        .serving(fenders_control_plane::store::Serves::Edge);
+    edge.gateway_flush().await.unwrap();
+    let conn_id = uid();
+    edge.websocket_opened(&conn_id, &app_id, "/chat")
+        .await
+        .unwrap();
+
+    let control = Store::from_pool(l.store.pool.clone(), l.root.path())
+        .unwrap()
+        .serving(fenders_control_plane::store::Serves::Control);
+    let listed = control
+        .app_websocket(&l.operator, &l.tenant, &l.project, &app_id)
+        .await
+        .unwrap();
+    assert_eq!(listed["enabled"], true);
+    assert_eq!(listed["open"], 1);
+    assert_eq!(listed["connections"][0]["id"], conn_id);
+    assert_eq!(listed["connections"][0]["path"], "/chat");
+
+    // Failed push refund (`unspend`) preserves available transfer lease bytes.
+    let budgets = fenders_control_plane::lease::Budgets::default();
+    let key = (l.tenant.clone(), l.project.clone());
+    budgets.grant(&key, "2026-11-01", 1024);
+    assert!(budgets.spend(&key, 600));
+    assert!(!budgets.spend(&key, 600));
+    budgets.unspend(&key, 600);
+    assert!(budgets.spend(&key, 600));
+
+    l.finish().await;
+}

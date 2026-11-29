@@ -370,6 +370,21 @@ impl Budgets {
         }
     }
 
+    /// Gives back `bytes` that [`Self::spend`] deducted when the push failed
+    /// before reaching the client.
+    pub fn unspend(&self, key: &Key, bytes: i64) {
+        if bytes <= 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        if let Some(budget) = inner.budgets.get_mut(key) {
+            let refund = bytes.min(budget.used);
+            budget.used -= refund;
+            budget.available += refund;
+            budget.drawn = budget.drawn.saturating_sub(refund);
+        }
+    }
+
     /// Whether a flush has anything to do for the leases.
     pub fn due(&self) -> bool {
         let inner = self.lock();

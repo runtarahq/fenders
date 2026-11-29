@@ -1738,22 +1738,24 @@ fn gateway_host(parts: &axum::http::request::Parts, domain: &str) -> Result<Stri
 /// with 503.
 pub const GATEWAY_REQUESTS: usize = 4096;
 
+/// Shared concurrency gate for all gateway HTTP requests and WebSocket upgrades.
+pub(crate) fn acquire_gateway_permit() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    static REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GATEWAY_REQUESTS);
+    REQUESTS.try_acquire().map_err(|_| {
+        Error::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway capacity exhausted",
+        )
+    })
+}
+
 async fn gateway_dispatch_tracked(
     State(state): State<ApiState>,
     req: Request,
     dispatched: &mut bool,
 ) -> Result<Response> {
     use crate::db::s;
-    // Requests in flight at once in this process. One waiting for its app
-    // to start holds its body unread, in its connection: thousands may
-    // wait together, as many do when traffic comes to idle apps.
-    static REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GATEWAY_REQUESTS);
-    let permit = REQUESTS.try_acquire().map_err(|_| {
-        Error::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "gateway capacity exhausted",
-        )
-    })?;
+    let permit = acquire_gateway_permit()?;
     let (parts, body) = req.into_parts();
     let host = gateway_host(&parts, &state.domain)?;
     let host = host.as_str();

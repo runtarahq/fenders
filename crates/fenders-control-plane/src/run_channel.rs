@@ -482,9 +482,12 @@ pub(crate) async fn dispatch(State(store): State<Store>, request: Request) -> Re
             }
             ("POST" | "DELETE", Some(id)) => {
                 let (tenant, project) = store.sockets.owner(&app, id).ok_or_else(Error::missing)?;
-                let push = if parts.method == "DELETE" {
-                    Push::Close
+                let (push, charged) = if parts.method == "DELETE" {
+                    (Push::Close, 0i64)
                 } else {
+                    if !store.websocket_workspace_active(&tenant).await? {
+                        return Err(Error::new(StatusCode::FORBIDDEN, "workspace is suspended"));
+                    }
                     let text = parts
                         .headers
                         .get(header::CONTENT_TYPE)
@@ -493,16 +496,20 @@ pub(crate) async fn dispatch(State(store): State<Store>, request: Request) -> Re
                     let message = to_bytes(body, MAX_MESSAGE).await.map_err(|_| {
                         Error::new(StatusCode::PAYLOAD_TOO_LARGE, "message too large")
                     })?;
-                    // What it sends is counted against the transfer allowance.
-                    store
-                        .websocket_sent(&tenant, &project, message.len() as i64)
-                        .await?;
-                    match String::from_utf8(message.to_vec()) {
+                    let len = message.len() as i64;
+                    // What it sends is counted against the transfer allowance,
+                    // and refunded if the push does not enqueue.
+                    store.websocket_sent(&tenant, &project, len).await?;
+                    let push = match String::from_utf8(message.to_vec()) {
                         Ok(message) if text => Push::Text(message),
                         _ => Push::Binary(message),
-                    }
+                    };
+                    (push, len)
                 };
                 if !store.sockets.push(&app, id, push).await {
+                    if charged > 0 {
+                        store.gateway.budgets.unspend(&(tenant, project), charged);
+                    }
                     return Err(Error::missing());
                 }
                 Ok(Json(json!({"sent": true})).into_response())

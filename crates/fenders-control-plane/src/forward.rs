@@ -304,9 +304,9 @@ impl crate::store::Store {
             )
         })?;
         let peer = self.peer(forwarder, edge).await?;
-        if crate::websocket::wanted(request.headers()) {
+        if listener == Listener::Gateway && crate::websocket::wanted(request.headers()) {
             return self
-                .forward_upgrade(forwarder, &peer, listener, request)
+                .forward_upgrade(forwarder, &peer, listener, authority, request)
                 .await;
         }
         let (mut parts, body) = request.into_parts();
@@ -372,8 +372,33 @@ impl crate::store::Store {
         forwarder: &Forwarder,
         peer: &Peer,
         listener: Listener,
+        authority: Option<&str>,
         mut request: Request<Body>,
     ) -> Result<Response<Body>> {
+        // Validate upgrade handshake headers before opening a fresh TCP+TLS
+        // connection to the owning edge.
+        let valid_upgrade = request.method() == axum::http::Method::GET
+            && request
+                .headers()
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+                })
+            && request
+                .headers()
+                .get("sec-websocket-version")
+                .and_then(|v| v.to_str().ok())
+                == Some("13")
+            && request
+                .headers()
+                .get("sec-websocket-key")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| !v.is_empty());
+        if !valid_upgrade {
+            return Err(Error::invalid("not a WebSocket request"));
+        }
         let client = hyper::upgrade::on(&mut request);
         let tls = forwarder.connect(peer, b"http/1.1").await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
@@ -386,10 +411,18 @@ impl crate::store::Store {
             .path_and_query()
             .map_or("/", |p| p.as_str())
             .to_owned();
+        if !target.starts_with('/') {
+            return Err(Error::invalid("invalid request target"));
+        }
         parts.uri = target
             .parse()
             .map_err(|_| Error::invalid("invalid request target"))?;
         parts.version = axum::http::Version::HTTP_11;
+        if let Some(authority) = authority
+            && let Ok(host) = HeaderValue::from_str(authority)
+        {
+            parts.headers.insert(header::HOST, host);
+        }
         parts
             .headers
             .insert(FORWARDED, HeaderValue::from_static(listener.name()));
