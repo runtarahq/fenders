@@ -28,14 +28,22 @@ type SendIo=Box<dyn std::future::Future<Output=wasmtime_wasi_http::Result<()>>+S
 impl WasiHttpHooks for HttpPolicy {
     fn send_request(&mut self,request:hyper::Request<WasiBody>,options:Option<RequestOptions>,io:SendIo)
         ->Box<dyn std::future::Future<Output=wasmtime_wasi_http::Result<(hyper::Response<WasiBody>,SendIo)>>+Send> {
-        let _=io;
-        let tls=request.uri().scheme()==Some(&hyper::http::uri::Scheme::HTTPS);
+        let tls=match request.uri().scheme() {
+            Some(scheme) if scheme==&hyper::http::uri::Scheme::HTTPS=>true,
+            Some(scheme) if scheme==&hyper::http::uri::Scheme::HTTP=>false,
+            _=>return Box::new(async {Err(wasmtime_wasi_http::Error::HttpRequestDenied)}),
+        };
         let scheme=if tls {"https"} else {"http"};
         let origin=request.uri().authority().filter(|a|!a.as_str().contains('@')).map(|a|format!("{scheme}://{}:{}",a.host().to_ascii_lowercase(),a.port_u16().unwrap_or(if tls {443} else {80})));
         // The host-bound origin needs no grant; it reaches the node, never the network.
         if origin.is_some() && origin==self.host {
             return Box::new(async move {
-                Ok((host_origin::send(request).await?,Box::new(async {Ok(())}) as SendIo))
+                let body_io=tokio::spawn(Box::into_pin(io));
+                let response=host_origin::send(request).await?;
+                let combined:SendIo=Box::new(async move {
+                    body_io.await.unwrap_or(Ok(()))
+                });
+                Ok((response,combined))
             });
         }
         if self.deny || !origin.is_some_and(|o|self.allowed.contains(&o)) {
@@ -43,8 +51,13 @@ impl WasiHttpHooks for HttpPolicy {
         }
         Box::new(async move {
             use http_body_util::BodyExt;
-            let (response,io)=fenders_guest_http::send_request(request,options).await?;
-            Ok((response.map(BodyExt::boxed_unsync),Box::new(io) as SendIo))
+            let body_io=tokio::spawn(Box::into_pin(io));
+            let (response,conn_io)=fenders_guest_http::send_request(request,options).await?;
+            let combined:SendIo=Box::new(async move {
+                let (a,b)=tokio::join!(async move { body_io.await.unwrap_or(Ok(())) },conn_io);
+                a.and(b)
+            });
+            Ok((response.map(BodyExt::boxed_unsync),combined))
         })
     }
 }

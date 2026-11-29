@@ -215,24 +215,9 @@ pub fn validate_boot(config: &Value) -> Result<()> {
     Ok(())
 }
 pub fn normalize_origin(origin: &Value) -> Result<String> {
-    let u = url::Url::parse(text(origin)?).map_err(|_| Error::invalid("invalid HTTP origin"))?;
-    if !matches!(u.scheme(), "http" | "https")
-        || u.host_str().is_none()
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.path() != "/"
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || u.host_str().unwrap().contains(':')
-    {
-        return Err(Error::invalid("invalid HTTP origin"));
-    }
-    Ok(format!(
-        "{}://{}:{}",
-        u.scheme(),
-        u.host_str().unwrap(),
-        u.port_or_known_default().unwrap()
-    ))
+    let parsed = fenders_egress::Origin::parse(text(origin)?)
+        .map_err(|_| Error::invalid("invalid HTTP origin"))?;
+    Ok(parsed.to_string())
 }
 /// A launch that asks for its guest's output to be kept (`output`): the
 /// environment variables whose values are masked in it, sorted, each a string
@@ -1428,6 +1413,28 @@ mod destination_tests {
             "169.253.0.1",
         ] {
             assert!(!local(ip), "{ip}");
+        }
+    }
+
+    #[test]
+    fn normalize_origin_matches_egress_origin_parser() {
+        use serde_json::json;
+        assert_eq!(
+            super::normalize_origin(&json!("https://API.EXAMPLE.COM")).unwrap(),
+            "https://api.example.com:443"
+        );
+        assert_eq!(
+            super::normalize_origin(&json!("http://fenders.internal")).unwrap(),
+            "http://fenders.internal:80"
+        );
+        for bad in [
+            "https://example.com.",
+            "https://example.com.:443",
+            "https://0177.0.0.1:443",
+            "https://2130706433:443",
+            "ftp://example.com:21",
+        ] {
+            assert!(super::normalize_origin(&json!(bad)).is_err(), "{bad}");
         }
     }
 }

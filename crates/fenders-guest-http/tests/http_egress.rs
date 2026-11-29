@@ -184,6 +184,25 @@ fn real_adapter_enforces_pins_returns_redirects_and_bounds_tls_setup() {
 }
 
 #[tokio::test]
+async fn non_http_schemes_are_rejected_by_send_request() {
+    use fenders_guest_http::send_request;
+    use http_body_util::BodyExt;
+    use wasmtime_wasi_http::Error as ErrorCode;
+    for uri in ["ftp://127.0.0.1:80/", "ws://127.0.0.1:80/"] {
+        let request = hyper::Request::builder()
+            .uri(uri)
+            .body(
+                http_body_util::Empty::<bytes::Bytes>::new()
+                    .map_err(|_| unreachable!())
+                    .boxed(),
+            )
+            .unwrap();
+        let result = send_request(request, None).await;
+        assert!(matches!(result, Err(ErrorCode::HttpRequestDenied)), "{uri}");
+    }
+}
+
+#[tokio::test]
 async fn transport_child() {
     use fenders_guest_http::send_request;
     use http_body_util::BodyExt;

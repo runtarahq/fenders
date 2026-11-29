@@ -40,7 +40,11 @@ pub async fn send_request(
 > {
     let uri = req.uri();
     let authority = uri.authority().ok_or(Error::HttpRequestUriInvalid)?;
-    let use_tls = uri.scheme() == Some(&Scheme::HTTPS);
+    let use_tls = match uri.scheme() {
+        Some(scheme) if scheme == &Scheme::HTTPS => true,
+        Some(scheme) if scheme == &Scheme::HTTP => false,
+        _ => return Err(Error::HttpRequestDenied),
+    };
     let authority = if authority.port().is_some() {
         authority.to_string()
     } else {
@@ -69,11 +73,16 @@ pub async fn send_request(
 
     let stream = tokio::time::timeout_at(
         connect_deadline,
-        crate::platform::connect(&authority, use_tls),
+        crate::platform::connect(&authority, use_tls, connect_deadline),
     )
     .await
     .map_err(|_| Error::ConnectionTimeout)??;
     let stream = if use_tls {
+        // Canonicalize once so both root-store selection and TLS server-name
+        // verification operate on the normalized authority.
+        let authority = fenders_egress::Origin::parse(&format!("https://{authority}"))
+            .map_err(|_| Error::HttpRequestDenied)?
+            .authority();
         // derived from https://github.com/rustls/rustls/blob/main/examples/src/bin/simpleclient.rs
         let root_cert_store = crate::platform::root_store(&authority)?;
         let mut config = rustls::ClientConfig::builder()
@@ -83,9 +92,6 @@ pub async fn send_request(
         let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
         // The server name comes from the canonical origin, while the socket
         // was dialed at the pinned address.
-        let authority = fenders_egress::Origin::parse(&format!("https://{authority}"))
-            .map_err(|_| Error::HttpRequestDenied)?
-            .authority();
         let domain = tls_server_name(&authority)?;
         let stream = tokio::time::timeout_at(connect_deadline, connector.connect(domain, stream))
             .await
