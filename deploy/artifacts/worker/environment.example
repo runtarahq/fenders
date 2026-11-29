@@ -11,4 +11,4 @@ FENDERS_MAX_INSTANCES=1
 # --egress-budget makes the node serve the outbound byte limit: set it on a
 # node registered with egress_budget_required, which is otherwise given no
 # run with a connection.
-#FENDERS_NODE_OPTIONS=--egress-budget
+FENDERS_NODE_OPTIONS=--egress-budget

@@ -3,17 +3,24 @@ set -eu
 # Drain and confirm termination through Fenders before replacing this bundle.
 # Never stop a worker or release its reservations from a package script.
 if [ -d /run/systemd/system ]; then
-    state=$(systemctl show fenders-worker.service --property=ActiveState --value) || {
-        echo 'Cannot determine worker service state; package change refused.' >&2
-        exit 1
-    }
-    case "$state" in
-        inactive|failed) ;;
-        *)
-            echo 'Drain the worker, confirm its executions stopped, then stop fenders-worker.service before changing the package.' >&2
+    for unit in fenders-worker.service fenders-worker.socket; do
+        load=$(systemctl show "$unit" --property=LoadState --value 2>/dev/null) || {
+            echo "Cannot determine $unit load state; package change refused." >&2
             exit 1
-            ;;
-    esac
+        }
+        [ "$load" = "not-found" ] && continue
+        state=$(systemctl show "$unit" --property=ActiveState --value) || {
+            echo "Cannot determine $unit state; package change refused." >&2
+            exit 1
+        }
+        case "$state" in
+            inactive|failed) ;;
+            *)
+                echo "Drain the worker, confirm its executions stopped, then stop $unit before changing the package." >&2
+                exit 1
+                ;;
+        esac
+    done
 fi
 # KillMode=process preserves detached VMs after the supervisor exits: their
 # shims and VMMs are in the cgroup root the unit gives the agent

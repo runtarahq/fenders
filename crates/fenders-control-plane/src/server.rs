@@ -21,6 +21,10 @@ struct Args {
     port: u16,
     #[arg(long, default_value = "127.0.0.1")]
     host: IpAddr,
+    /// Bind address for internal-only listeners (node peer 9091, run channel
+    /// 9093, edge health 9095, edge forward 9096). Defaults to --host.
+    #[arg(long)]
+    internal_host: Option<IpAddr>,
     #[arg(long)]
     dev_http: bool,
     #[arg(long, default_value_t = 9091)]
@@ -213,7 +217,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         store.migrate().await?;
         Some(store.bootstrap().await?)
     };
-    let listener = tokio::net::TcpListener::bind((args.host, args.port)).await?;
+    let internal_host = args.internal_host.unwrap_or(args.host);
+    let primary_host = if role == Role::Edge {
+        internal_host
+    } else {
+        args.host
+    };
+    let listener = tokio::net::TcpListener::bind((primary_host, args.port)).await?;
     match &credential {
         Some(credential) => eprintln!(
             "Fenders Rust management API: {}://{}; credential file: {}",
@@ -314,7 +324,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )];
         if serves(Part::NodePeer) {
             listeners.push((
-                tokio::net::TcpListener::bind((args.host, args.internal_port)).await?,
+                tokio::net::TcpListener::bind((internal_host, args.internal_port)).await?,
                 internal,
                 api::internal(store.clone()),
             ));
@@ -332,7 +342,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // Other edges pass this one requests of the apps it owns,
                 // showing the certificates they were registered with.
                 streaming.push((
-                    tokio::net::TcpListener::bind((args.host, args.forward_port)).await?,
+                    tokio::net::TcpListener::bind((internal_host, args.forward_port)).await?,
                     transport::server_config(&tls.cert, &tls.key, Some(&tls.ca))?,
                     crate::forward::router(state.clone()),
                 ));
@@ -340,7 +350,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             if role == Role::Edge || args.run_channel_endpoint.is_some() {
                 // The management configuration: this certificate, no client one.
                 streaming.push((
-                    tokio::net::TcpListener::bind((args.host, args.run_channel_port)).await?,
+                    tokio::net::TcpListener::bind((internal_host, args.run_channel_port)).await?,
                     management,
                     crate::run_channel::router(store.clone()),
                 ));
@@ -534,5 +544,22 @@ mod tests {
             database_url(Some(&link)),
             Err("cannot read database URL credential file")
         );
+    }
+
+    #[test]
+    fn internal_host_flag_parses_and_defaults_to_host() {
+        let parsed = Args::try_parse_from(["fenders-control-plane", "--host", "0.0.0.0"]).unwrap();
+        assert_eq!(parsed.host, IpAddr::from([0, 0, 0, 0]));
+        assert_eq!(parsed.internal_host, None);
+        let split = Args::try_parse_from([
+            "fenders-control-plane",
+            "--host",
+            "0.0.0.0",
+            "--internal-host",
+            "10.0.0.5",
+        ])
+        .unwrap();
+        assert_eq!(split.host, IpAddr::from([0, 0, 0, 0]));
+        assert_eq!(split.internal_host, Some(IpAddr::from([10, 0, 0, 5])));
     }
 }

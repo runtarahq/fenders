@@ -13,7 +13,7 @@ StateDirectory=fenders/worker
 StateDirectoryMode=0700
 Delegate=cpu memory pids
 DelegateSubgroup=supervisor
-ExecStartPre=/bin/sh -c 'echo "+cpu +memory +pids" > /sys/fs/cgroup/system.slice/%n/cgroup.subtree_control'
+ExecStartPre=/bin/sh -c 'mkdir -p /sys/fs/cgroup/fenders-runs && echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control && echo "+cpu +memory +pids" > /sys/fs/cgroup/fenders-runs/cgroup.subtree_control'
 ExecStart=/usr/lib/fenders/worker/fenders-node service-run \
     --state /var/lib/fenders/worker --package-build /usr/lib/fenders/worker \
     --selection /etc/fenders/worker/selected-release.json --releases /var/lib/fenders/releases -- \
@@ -32,12 +32,15 @@ KillMode=process
 TimeoutStopSec=100s
 UMask=0077
 LimitCORE=0
+LimitNOFILE=65536
 # The agent is root: it makes cgroups, drops runs to uids of their own and
 # opens /dev/kvm for them. What it has no use for is taken away, from it and
 # from everything it starts. Not here, because the agent needs them: writable
 # /sys (its runs' cgroups), devices (/dev/kvm), and its capabilities.
 NoNewPrivileges=yes
+PrivateTmp=yes
 ProtectHome=yes
+ProtectClock=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectHostname=yes

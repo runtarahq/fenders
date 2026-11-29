@@ -16,7 +16,37 @@ const UNIT: &str = "fenders-control-plane.service";
 const CONFIG: &str = "/etc/fenders/control";
 const STATE: &str = "/var/lib/fenders/control";
 const UNIT_TEXT: &str = include_str!("../../../deploy/systemd/fenders-control-plane.service");
+const EDGE_UNIT_TEXT: &str = include_str!("../../../deploy/systemd/fenders-edge.service");
 const USER_TEXT: &str = include_str!("../../../deploy/systemd/fenders-control.conf");
+
+#[test]
+fn control_and_edge_systemd_units_separate_users_and_harden_sandboxing() {
+    assert!(USER_TEXT.contains("u fenders-control "));
+    assert!(USER_TEXT.contains("u fenders-edge "));
+    let control_lines: Vec<&str> = UNIT_TEXT.lines().map(str::trim).collect();
+    let edge_lines: Vec<&str> = EDGE_UNIT_TEXT.lines().map(str::trim).collect();
+    assert!(control_lines.contains(&"User=fenders-control"));
+    assert!(control_lines.contains(&"Group=fenders-control"));
+    assert!(edge_lines.contains(&"User=fenders-edge"));
+    assert!(edge_lines.contains(&"Group=fenders-edge"));
+    for directive in [
+        "ProtectClock=yes",
+        "ProtectHostname=yes",
+        "ProtectProc=invisible",
+        "ProcSubset=pid",
+        "SystemCallFilter=@system-service",
+        "SystemCallArchitectures=native",
+    ] {
+        assert!(
+            control_lines.contains(&directive),
+            "control unit missing {directive}"
+        );
+        assert!(
+            edge_lines.contains(&directive),
+            "edge unit missing {directive}"
+        );
+    }
+}
 
 fn output(program: &str, args: &[&str]) -> Output {
     Command::new("timeout")

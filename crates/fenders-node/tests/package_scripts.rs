@@ -51,7 +51,9 @@ fn the_worker_unit_takes_away_what_the_agent_has_no_use_for() {
     let directives: Vec<&str> = UNIT.lines().map(str::trim).collect();
     for wanted in [
         "NoNewPrivileges=yes",
+        "PrivateTmp=yes",
         "ProtectHome=yes",
+        "ProtectClock=yes",
         "ProtectKernelModules=yes",
         "ProtectKernelLogs=yes",
         "ProtectHostname=yes",
@@ -61,9 +63,21 @@ fn the_worker_unit_takes_away_what_the_agent_has_no_use_for() {
         "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
         "UMask=0077",
         "LimitCORE=0",
+        "LimitNOFILE=65536",
     ] {
         assert!(directives.contains(&wanted), "{wanted}");
     }
+    assert!(
+        UNIT.contains("/sys/fs/cgroup/fenders-runs/cgroup.subtree_control"),
+        "ExecStartPre must enable controllers on the runs cgroup root"
+    );
+    let env_example = include_str!("../../../deploy/artifacts/worker/environment.example");
+    assert!(
+        env_example
+            .lines()
+            .any(|line| line.trim() == "FENDERS_NODE_OPTIONS=--egress-budget"),
+        "environment.example must enable --egress-budget by default"
+    );
     // And not what it needs: its runs' cgroups, /dev/kvm, its capabilities.
     for kept in [
         "ProtectControlGroups",
@@ -75,6 +89,53 @@ fn the_worker_unit_takes_away_what_the_agent_has_no_use_for() {
     }
     // An operator's own flags reach the node.
     assert!(UNIT.contains("$FENDERS_NODE_OPTIONS"));
+}
+
+#[test]
+fn preinst_rejects_active_worker_socket_as_well_as_service() {
+    use std::os::unix::fs::PermissionsExt;
+    assert!(PREINST.contains("fenders-worker.socket"));
+    // Run the systemd branch with a fake systemctl in PATH by rewriting the
+    // `/run/systemd/system` directory check to a temporary directory.
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let fake_systemd = root.path().join("systemd");
+    std::fs::create_dir(&fake_systemd).unwrap();
+    let systemctl = bin.join("systemctl");
+    let run_with_states = |service_state: &str, socket_state: &str| {
+        std::fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\nunit=$2\nprop=$3\nif [ \"$prop\" = \"--property=LoadState\" ]; then echo loaded; exit 0; fi\nif [ \"$unit\" = \"fenders-worker.service\" ]; then echo {service_state}; else echo {socket_state}; fi\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = PREINST.replace("/run/systemd/system", &fake_systemd.display().to_string());
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Command::new("sh")
+            .args(["-c", &script])
+            .env("PATH", path_env)
+            .env("FENDERS_RUN_CGROUP", root.path().join("absent"))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(run_with_states("inactive", "inactive"));
+    assert!(
+        !run_with_states("inactive", "listening"),
+        "active fenders-worker.socket must block package change"
+    );
+    assert!(
+        !run_with_states("active", "inactive"),
+        "active fenders-worker.service must block package change"
+    );
 }
 
 #[test]
