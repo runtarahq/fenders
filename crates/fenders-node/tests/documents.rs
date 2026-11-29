@@ -96,3 +96,22 @@ fn the_status_page_says_what_a_node_is_trusted_with() {
     assert!(flat.contains("a node is trusted with components as it is with secrets"));
     assert!(flat.contains("Compiles are taken up in turn among workspaces"));
 }
+
+#[test]
+fn embedding_node_doc_spec_example_matches_node_validation_and_outcome_status() {
+    let doc = include_str!("../../../docs/EMBEDDING-NODE.md");
+    let start = doc.find("```json\n").unwrap() + "```json\n".len();
+    let end = start + doc[start..].find("\n```").unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&doc[start..end]).expect("EMBEDDING-NODE.md example must be JSON");
+    assert!(
+        value["channel"]["trust"]["ca_pem"].is_string(),
+        "channel.trust.ca_pem must be nested under channel.trust"
+    );
+    fenders_node::core::validate_spec(&value["guest"])
+        .expect("EMBEDDING-NODE.md guest spec must pass validate_spec");
+    assert!(
+        doc.contains("| `POST v1/run/outcome` |") && !doc.contains("outcome` | The VM ended without the guest reporting an outcome itself. JSON: how it ended | `204`"),
+        "POST v1/run/outcome status in EMBEDDING-NODE.md must be 200, not 204"
+    );
+}

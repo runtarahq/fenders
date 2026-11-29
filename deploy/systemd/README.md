@@ -74,7 +74,10 @@ This policy controls new registrations, not retroactive revocation of existing
 pinned endpoints. Revoke existing app connections explicitly when removing access.
 
 For a deployment that permits HTTPS destinations, extend `ExecStart` with
-`--public-egress`.
+`--public-egress <PATH>` (pointing to the JSON file naming the DNS-over-TLS
+resolver and `denied_ipv4` ranges). To bind internal-only ports (`9091`, `9093`,
+`9095`, `9096`) to a private interface separately from `--host`, also pass
+`--internal-host <IP>`.
 Use `systemctl edit --full fenders-control-plane.service` to preserve the complete
 command and append those explicit flags. Keep configuration read-only to the
 service and readable by its group, and review local changes when updating the
@@ -114,13 +117,15 @@ sudo systemctl start fenders-control-plane.service
 ```
 
 An explicit `systemctl stop` sends SIGTERM and suppresses automatic restart.
-The TLS management, internal and gateway listeners stop accepting together, then
-finish their accepted connections. Each retains its existing 10-second TLS
-handshake and 80-second connection deadline; draining does not extend either.
-All three listeners must finish before the daemon exits, and background loops
-remain active during this drain. Remove the retiring instance from traffic and
-route new requests to a ready replacement before sending SIGTERM. There is no
-automatic replay of interrupted HTTP requests.
+The TLS management, internal, gateway and run-channel listeners stop accepting
+together, then finish their accepted connections. Management (`9090`) and
+internal (`9091`) retain their 10-second TLS handshake and 80-second connection
+deadline; gateway (`9092`), run-channel (`9093`) and edge-forward (`9096`)
+stream listeners close idle connections after 120 seconds and allow a 10-second
+drain window on shutdown. All listeners must finish before the daemon exits, and
+background loops remain active during this drain. Remove the retiring instance
+from traffic and route new requests to a ready replacement before sending
+SIGTERM. There is no automatic replay of interrupted HTTP requests.
 
 The whole service cgroup is killed after a 100-second stop deadline if it has not
 exited, leaving room beyond the combined 90-second connection bound. This does
@@ -174,14 +179,19 @@ For each edge:
    `POST /v1/edges {"name":"edge-1","cert_sha256":"…","endpoint":"https://edge-1.internal:9096"}`.
 2. Write what it is given of the encryption key, on the control host:
    `fenders-keys edge --state /var/lib/fenders/control --output edge.key`, and
-   install it as `/var/lib/fenders/edge/edge.key`, `fenders-control:fenders-control`,
-   `0600`. The edge holds no encryption key: it can open no tenant's secret.
+   install it as `/var/lib/fenders/edge/edge.key`, `fenders-edge:fenders-edge`,
+   `0600`. The edge runs under its own `fenders-edge` system user (created by
+   `fenders-control.conf`) and holds no encryption key: it can open no tenant's
+   secret or `/var/lib/fenders/control`.
 3. `/etc/fenders/edge/`: `environment` (`FENDERS_EDGE_NAME=edge-1`,
    `FENDERS_APP_DOMAIN=…`), `database-url`, `ca.pem`, `edge.pem`,
-   `edge-tls.key`, `gateway.pem`, `gateway.key`, owned and moded as the
-   control plane's files are.
-4. Open 9092 and 9093 to its balancers, 9096 to the other edges, and 9095
-   (`/healthz`, `/readyz`, the operator's status) to whatever watches it.
+   `edge-tls.key`, `gateway.pem`, `gateway.key`, owned by `root:fenders-edge`
+   (or `root:root` `0600` for `LoadCredential` private keys and `database-url`).
+4. Open 9092 and 9093 to its balancers, 9096 to the other edges and the control
+   process (for forwarding and authenticated gate-close RPCs), and 9095
+   (`/healthz`, `/readyz`, the operator's status) to whatever watches it. Pass
+   `--internal-host <PRIVATE_IP>` to keep 9093, 9095 and 9096 off public
+   interfaces.
 
 An edge does not migrate the schema: start or upgrade the control process
 first. Its `/readyz` answers ready while it serves, from memory if the
@@ -206,20 +216,19 @@ release overlap, not permission to mix arbitrary binaries or database revisions.
    key, domain, authentication configuration and network policies. Copying only
    the database or starting with a new local state directory cannot preserve
    this pairing. Keep the existing recovery/key-rotation barriers in force.
-2. Give each replica a separate service and three backend listener ports. Copy
+2. Give each replica a separate service and four backend listener ports. Copy
    the maintained unit for B, preserving its account, credentials, state directory,
    confinement and 100-second stop deadline. Change its binary path and ports in
    the complete `ExecStart`; retain all configured egress
-   flags. For example, A can retain 9090/9091/9092 and B use
-   19090/19091/19092. Verify both units before starting B. Starting B runs pending
+   flags. For example, A can retain 9090/9091/9092/9093 and B use
+   19090/19091/19092/19093. Verify both units before starting B. Starting B runs pending
    migrations inside the existing database mutation lock. B records the frozen
    WASM-only baseline in `control_schema_migrations`; subsequent B startups check
    its checksum and skip applied DDL. Unknown or modified history refuses startup.
    Key identity and recovery checks still execute on every startup/transaction.
-   Current source appends HTTP-run metadata as migration 2, retaining the exact
-   migration-1 receipt. A binary supporting only version 1 refuses version 2;
-   the pinned A/B acceptance does not qualify that additional rollback
-   window. Keep rollback targets within their declared schema support.
+   Current source carries 26 immutable migrations, retaining exact earlier
+   migration receipts. A binary supporting only an earlier schema version refuses
+   a newer database; keep rollback targets within their declared schema support.
 3. Start B while A serves. Check B directly using a certificate-covered address
    and the Rust CLI's credential-file option, for example:
 

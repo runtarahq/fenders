@@ -49,14 +49,16 @@ a credential, so nothing logs it.
   "run": {"execution": "your-run-id", "generation": 1, "trace_id": "optional"},
   "channel": {
     "endpoint": "https://control.example:9093/run/your-run-id/1",
-    "credential": "the bearer this launch sends",
-    "ca_pem": "-----BEGIN CERTIFICATE-----…",
-    "server_name": "optional, when the certificate is for another name"
+    "credential": "bearer-token-issued-for-this-launch",
+    "trust": {
+      "ca_pem": "-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n",
+      "server_name": "control.example"
+    }
   },
   "artifact": {"component": "/path/to/component.cwasm"},
   "uid": 61000, "gid": 61000,
   "guest": {
-    "artifact": "sha256 of the component",
+    "artifact": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     "mode": "command",
     "cpu_percent": 100,
     "guest_memory_mib": 566, "host_memory_mib": 598, "wasm_memory_mib": 256,
@@ -103,7 +105,7 @@ time either way.
 
 | Call | When | Answer |
 |---|---|---|
-| `POST v1/run/outcome` | The VM ended without the guest reporting an outcome itself. JSON: how it ended | `204` |
+| `POST v1/run/outcome` | The VM ended without the guest reporting an outcome itself. JSON: how it ended | `200` |
 | `POST v1/run/output` | A batch of output records: at most 64 records or 48 KiB, or after 200 ms; one sequence across both streams | `2xx`. A `4xx` or `501` to the first batch ends capture for that run; the run goes on |
 | `POST v1/run/egress` | An ask for outbound bytes: `{"bytes", "expected_revision", …}` | `200 {"revision", "state": "active", "ceiling_bytes", "ttl_ms"}`; `429 {"available_bytes"}` when the allowance cannot cover it; `409` for a stale revision |
 | `POST v1/run/http/next` | An HTTP run asks for its next request, and waits | `200` with a framed request, or `204` to ask again |
