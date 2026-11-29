@@ -45,23 +45,21 @@ pub struct RunEvent<'a> {
 fn occurrence(
     schedule: &crate::schedule::Schedule,
     value: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<chrono::DateTime<chrono::Utc>> {
+    now: jiff::Timestamp,
+) -> Result<jiff::Timestamp> {
     let refused = || {
         Error::invalid(
             "trigger time must be a schedule time from the last 30 days or one of the next five",
         )
     };
-    let time = chrono::DateTime::parse_from_rfc3339(value)
-        .map_err(|_| refused())?
-        .with_timezone(&chrono::Utc);
+    let time = crate::schedule::parse_rfc3339(value).map_err(|_| refused())?;
     let upcoming = schedule.next(now, 5)?;
     let exact = schedule
-        .next(time - chrono::Duration::nanoseconds(1), 1)?
+        .next(time - jiff::SignedDuration::from_nanos(1), 1)?
         .first()
         == Some(&time);
     if !exact
-        || time < now - chrono::Duration::days(30)
+        || time < now - jiff::SignedDuration::from_hours(30 * 24)
         || upcoming.last().is_some_and(|last| time > *last)
     {
         return Err(refused());
@@ -719,7 +717,7 @@ impl Store {
             if trigger_time.is_some() {
                 return Err(Error::invalid("a manual run uses the current time"));
             }
-            json!({"trigger":"manual","trigger_time":now.to_rfc3339(),"run_id":run_id})
+            json!({"trigger":"manual","trigger_time":crate::schedule::format_rfc3339_utc(now),"run_id":run_id})
         } else {
             // The app receives what a scheduled run at that time receives.
             let parsed = crate::schedule::Schedule::parse(
@@ -730,7 +728,7 @@ impl Store {
                 None => now,
                 Some(value) => occurrence(&parsed, value, now)?,
             };
-            json!({"trigger":"schedule","trigger_time":time.to_rfc3339(),"run_id":run_id,"schedule":schedule["expression"],"schedule_timezone":schedule["timezone"]})
+            json!({"trigger":"schedule","trigger_time":crate::schedule::format_rfc3339_utc(time),"run_id":run_id,"schedule":schedule["expression"],"schedule_timezone":schedule["timezone"]})
         };
         idle(&mut tx, app).await?;
         let release = one(&mut tx,"SELECT l.*,v.inspection FROM app_releases l JOIN app_versions v ON v.id=l.version_id WHERE l.id=$1",args![row["active_release_id"]]).await?;

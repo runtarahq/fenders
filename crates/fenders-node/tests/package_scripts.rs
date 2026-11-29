@@ -293,6 +293,8 @@ fn the_lockfile_holds_no_release_with_an_advisory_this_audit_found() {
         "oauth2",
         "crypto-bigint",
         "rustls-pemfile",
+        "chrono",
+        "chrono-tz",
     ] {
         assert!(locked(gone).is_empty(), "{gone}");
     }

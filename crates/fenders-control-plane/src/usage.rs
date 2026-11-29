@@ -152,15 +152,14 @@ impl Store {
         project: Option<&str>,
         page: HistoryPage,
     ) -> Result<Value> {
-        use chrono::Datelike;
         p.scope(tenant, project, false, false)?;
         let limit = integer(&json!(page.limit.unwrap_or(13)), 1, 60)?;
         if let Some(before) = &page.before {
-            let date = chrono::NaiveDate::parse_from_str(before, "%Y-%m-%d")
+            let date = jiff::civil::Date::strptime("%Y-%m-%d", before)
                 .map_err(|_| Error::invalid("invalid history month"))?;
             if date.day() != 1
                 || !(1970..=9999).contains(&date.year())
-                || date.format("%Y-%m-%d").to_string() != *before
+                || date.to_string() != *before
             {
                 return Err(Error::invalid("invalid history month"));
             }

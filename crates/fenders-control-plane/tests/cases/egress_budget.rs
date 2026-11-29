@@ -772,7 +772,7 @@ async fn cumulative_unsigned_limits_do_not_overflow_or_block_final_settlement() 
 
 fn final_report(e: &Value, sequence: i64, count: u64) -> Value {
     json!({"id":e["id"],"generation":e["generation"],"sequence":sequence,"state":"exited","cpu_usec":0,"memory_bytes":0,
-        "egress":{"contract":"socket-payload-v1","boot_id":"test-boot","bytes":count,"in_flight":0,"complete":true,"observed":chrono::Utc::now().timestamp_micros() as f64/1e6},
+        "egress":{"contract":"socket-payload-v1","boot_id":"test-boot","bytes":count,"in_flight":0,"complete":true,"observed":jiff::Timestamp::now().as_microsecond() as f64/1e6},
         "egress_authority":{"contract":CONTRACT,"boot_id":"test-boot","launcher_digest":LAUNCHER}})
 }
 async fn heartbeat(
@@ -886,7 +886,7 @@ async fn terminal_unknown_or_contradictory_counters_charge_only_existing_hold() 
                 prior["egress"]["complete"] = json!(false);
                 heartbeat(&l, &node, json!([prior])).await.unwrap();
                 report["egress"]["observed"] =
-                    json!(chrono::Utc::now().timestamp_micros() as f64 / 1e6);
+                    json!(jiff::Timestamp::now().as_microsecond() as f64 / 1e6);
             }
             "outside" => report["egress"]["bytes"] = json!(5001),
             "lost" => {

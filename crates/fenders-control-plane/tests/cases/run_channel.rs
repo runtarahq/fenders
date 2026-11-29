@@ -520,7 +520,7 @@ async fn a_launch_under_the_outbound_byte_limit_is_granted_bytes_over_its_run_ch
     // and its credential is granted nothing more.
     l.store.heartbeat(node, json!({"boot_id":"test-boot","confinement":HOST_CONFINEMENT,"egress_budget_contract":CONTRACT,"launcher_digest":LAUNCHER,"reports":[
         {"id":id,"generation":generation,"sequence":9,"state":"exited","exit_code":0,"cpu_usec":0,"memory_bytes":0,
-         "egress":{"contract":"socket-payload-v1","boot_id":"test-boot","bytes":1234,"in_flight":0,"complete":true,"observed":chrono::Utc::now().timestamp_micros() as f64/1e6},
+         "egress":{"contract":"socket-payload-v1","boot_id":"test-boot","bytes":1234,"in_flight":0,"complete":true,"observed":jiff::Timestamp::now().as_microsecond() as f64/1e6},
          "egress_authority":{"contract":CONTRACT,"boot_id":"test-boot","launcher_digest":LAUNCHER}}]})).await.unwrap();
     assert_eq!(held().await, (1234, 0));
     assert_eq!(grant(8, "shim-7", 1).await.0, StatusCode::CONFLICT);

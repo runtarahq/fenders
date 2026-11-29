@@ -40,8 +40,8 @@ fn time(given: &Option<String>) -> Result<Option<String>> {
     given
         .as_deref()
         .map(|text| {
-            chrono::DateTime::parse_from_rfc3339(text)
-                .map(|time| time.to_rfc3339())
+            crate::schedule::parse_rfc3339(text)
+                .map(crate::schedule::format_rfc3339_utc)
                 .map_err(|_| Error::invalid("since and until are RFC 3339 times"))
         })
         .transpose()

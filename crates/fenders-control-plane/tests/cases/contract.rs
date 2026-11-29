@@ -172,7 +172,7 @@ fn check(spec: &Value, schema: &Value, value: &Value, at: &str, wrong: &mut Vec<
             "format" => {
                 if let Some(text) = value.as_str() {
                     let fits = match rule.as_str().unwrap() {
-                        "date-time" => chrono::DateTime::parse_from_rfc3339(text).is_ok(),
+                        "date-time" => fenders_control_plane::schedule::parse_rfc3339(text).is_ok(),
                         "uri" => text.contains("://"),
                         "binary" => true,
                         other => panic!("{at}: unknown format {other}"),

@@ -682,20 +682,29 @@ async fn compaction_is_atomic_with_reports_and_serializes_against_cleanup() {
     l.finish().await;
 }
 
-fn period_month(ago: u32) -> chrono::NaiveDate {
-    use chrono::Datelike;
-    chrono::Utc::now()
-        .date_naive()
-        .with_day(1)
+fn period_month(ago: u32) -> jiff::civil::Date {
+    let today = jiff::tz::Offset::UTC
+        .to_datetime(jiff::Timestamp::now())
+        .date();
+    let total = i32::from(today.year()) * 12 + i32::from(today.month() - 1) - ago as i32;
+    jiff::civil::Date::new(
+        total.div_euclid(12) as i16,
+        (total.rem_euclid(12) + 1) as i8,
+        1,
+    )
+    .unwrap()
+}
+fn noon_utc(date: jiff::civil::Date) -> f64 {
+    jiff::tz::Offset::UTC
+        .to_timestamp(date.at(12, 0, 0, 0))
         .unwrap()
-        .checked_sub_months(chrono::Months::new(ago))
-        .unwrap()
+        .as_second() as f64
 }
 fn period_counter(
     at: f64,
     expired: u64,
     complete: bool,
-    entries: &[(chrono::NaiveDate, u64)],
+    entries: &[(jiff::civil::Date, u64)],
 ) -> Value {
     let bytes = entries
         .iter()
@@ -732,7 +741,7 @@ async fn monthly_payload_attribution_is_idempotent_scoped_and_retained_after_ter
     let prior = period_month(1);
     let current = period_month(0);
     let at = sample_time();
-    let old = prior.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp() as f64;
+    let old = noon_utc(prior);
     send_periods(
         &l,
         &node,
@@ -854,7 +863,7 @@ async fn monthly_expiration_preserves_known_history_and_never_charges_missing_de
     let ancient = period_month(24);
     let current = period_month(0);
     let at = sample_time();
-    let old = ancient.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp() as f64;
+    let old = noon_utc(ancient);
     send_periods(
         &l,
         &node,
@@ -1013,11 +1022,7 @@ async fn monthly_concurrent_reports_converge_and_previous_terminal_sources_prove
     let e = l.run(&op).await;
     old_execution(&l, &e).await;
     let previous = period_month(1);
-    let then = previous
-        .and_hms_opt(12, 0, 0)
-        .unwrap()
-        .and_utc()
-        .timestamp() as f64;
+    let then = noon_utc(previous);
     send_periods(
         &l,
         &node,

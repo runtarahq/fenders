@@ -1,8 +1,73 @@
 //! Bounded five-field cron evaluation. UTC occurrence identities are derived from
 //! local wall time; repeated DST minutes select only their earlier instant.
 use crate::error::{Error, Result};
-use chrono::{DateTime, Datelike, Duration, LocalResult, TimeZone, Utc};
-use chrono_tz::Tz;
+use jiff::{
+    SignedDuration, Timestamp,
+    fmt::temporal::DateTimePrinter,
+    tz::{AmbiguousOffset, Offset, TimeZone, TimeZoneDatabase},
+};
+use std::sync::OnceLock;
+
+/// Version of the bundled IANA Time Zone Database compiled into this binary.
+pub use jiff_tzdb::VERSION as IANA_TZDB_VERSION;
+
+const RFC3339_PRINTER: DateTimePrinter = DateTimePrinter::new();
+static BUNDLED_TZDB: OnceLock<TimeZoneDatabase> = OnceLock::new();
+
+fn bundled_tzdb() -> &'static TimeZoneDatabase {
+    BUNDLED_TZDB.get_or_init(TimeZoneDatabase::bundled)
+}
+
+/// Parses a strict RFC 3339 timestamp (`YYYY-MM-DD[Tt ]HH:MM:SS(.frac)?(Z|z|±HH:MM)`).
+pub fn parse_rfc3339(value: &str) -> Result<Timestamp> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return Err(Error::invalid("invalid RFC 3339 timestamp"));
+    }
+    let mut i = 19;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == start {
+            return Err(Error::invalid("invalid RFC 3339 timestamp"));
+        }
+    }
+    match bytes.get(i..) {
+        Some([b'Z' | b'z']) => {}
+        Some([b'+' | b'-', h1, h2, b':', m1, m2])
+            if [h1, h2, m1, m2].iter().all(|b| b.is_ascii_digit()) => {}
+        _ => return Err(Error::invalid("invalid RFC 3339 timestamp")),
+    }
+    value
+        .parse::<Timestamp>()
+        .map_err(|_| Error::invalid("invalid RFC 3339 timestamp"))
+}
+
+/// Formats a UTC instant as RFC 3339 with explicit `+00:00` offset.
+pub fn format_rfc3339_utc(time: Timestamp) -> String {
+    RFC3339_PRINTER.timestamp_with_offset_to_string(&time, Offset::UTC)
+}
+
+/// Formats an instant in the given timezone as RFC 3339 with its numeric UTC
+/// offset (no RFC 9557 zone bracket suffix).
+pub fn format_rfc3339_in_tz(time: Timestamp, timezone: &TimeZone) -> String {
+    RFC3339_PRINTER.timestamp_with_offset_to_string(&time, timezone.to_offset(time))
+}
+
+/// Formats a UTC instant truncated to whole seconds with a trailing `Z`.
+pub fn format_rfc3339_secs_z(time: Timestamp) -> String {
+    let whole = Timestamp::from_second(time.as_second()).unwrap_or(time);
+    whole.to_string()
+}
 
 #[derive(Debug)]
 struct Field {
@@ -60,7 +125,7 @@ impl Field {
 #[derive(Debug)]
 pub struct Schedule {
     pub expression: String,
-    pub timezone: Tz,
+    pub timezone: TimeZone,
     minute: Field,
     hour: Field,
     day: Field,
@@ -78,6 +143,12 @@ impl Schedule {
                 "cron requires five fields: minute hour day month weekday",
             ));
         }
+        let tz = bundled_tzdb()
+            .get(timezone)
+            .map_err(|_| Error::invalid("unknown IANA timezone"))?;
+        if tz.iana_name() != Some(timezone) {
+            return Err(Error::invalid("unknown IANA timezone"));
+        }
         let mut weekday = Field::parse(fields[4], 0, 7)?;
         for day in &mut weekday.values {
             if *day == 7 {
@@ -88,9 +159,7 @@ impl Schedule {
         weekday.values.dedup();
         Ok(Self {
             expression: fields.join(" "),
-            timezone: timezone
-                .parse()
-                .map_err(|_| Error::invalid("unknown IANA timezone"))?,
+            timezone: tz,
             minute: Field::parse(fields[0], 0, 59)?,
             hour: Field::parse(fields[1], 0, 23)?,
             day: Field::parse(fields[2], 1, 31)?,
@@ -99,11 +168,16 @@ impl Schedule {
         })
     }
 
+    pub fn timezone_name(&self) -> &str {
+        self.timezone.iana_name().unwrap_or("UTC")
+    }
+
     /// Strictly after `after`, at most 100 occurrences, searching at most eight
     /// years between occurrences (including the century leap-year gap).
     /// No wall-clock reads. Impossible expressions stop after eight years.
-    pub fn next(&self, after: DateTime<Utc>, count: usize) -> Result<Vec<DateTime<Utc>>> {
-        if !(1..=9999).contains(&after.year()) {
+    pub fn next(&self, after: Timestamp, count: usize) -> Result<Vec<Timestamp>> {
+        let after_year = Offset::UTC.to_datetime(after).year();
+        if !(1..=9999).contains(&after_year) {
             return Err(Error::invalid(
                 "schedule preview year must be between 1 and 9999",
             ));
@@ -113,28 +187,31 @@ impl Schedule {
                 "request between 1 and 100 schedule occurrences",
             ));
         }
-        let mut date = after.with_timezone(&self.timezone).date_naive();
+        let mut date = self.timezone.to_datetime(after).date();
         let mut result = Vec::new();
         let mut days_without_occurrence = 0;
         while days_without_occurrence < 8 * 366 {
-            let dom = self.day.contains(date.day());
-            let dow = self.weekday.contains(date.weekday().num_days_from_sunday());
+            let dom = self.day.contains(date.day() as u32);
+            let dow = self
+                .weekday
+                .contains(date.weekday().to_sunday_zero_offset() as u32);
             let day_matches = if self.day.wildcard || self.weekday.wildcard {
                 dom && dow
             } else {
                 dom || dow
             };
-            if self.month.contains(date.month()) && day_matches {
+            if self.month.contains(date.month() as u32) && day_matches {
                 for hour in &self.hour.values {
                     for minute in &self.minute.values {
-                        let wall = date
-                            .and_hms_opt(*hour, *minute, 0)
-                            .ok_or_else(Error::internal)?;
-                        let time = match self.timezone.from_local_datetime(&wall) {
-                            LocalResult::Single(t) => t.with_timezone(&Utc),
-                            LocalResult::Ambiguous(a, b) => a.min(b).with_timezone(&Utc),
-                            LocalResult::None => continue,
+                        let wall = date.at(*hour as i8, *minute as i8, 0, 0);
+                        let offset = match self.timezone.to_ambiguous_timestamp(wall).offset() {
+                            AmbiguousOffset::Unambiguous { offset } => offset,
+                            AmbiguousOffset::Fold { before, .. } => before,
+                            AmbiguousOffset::Gap { .. } => continue,
                         };
+                        let time = offset
+                            .to_timestamp(wall)
+                            .map_err(|_| Error::invalid("schedule date outside supported range"))?;
                         if time > after {
                             result.push(time);
                             days_without_occurrence = 0;
@@ -146,8 +223,8 @@ impl Schedule {
                 }
             }
             date = date
-                .succ_opt()
-                .ok_or_else(|| Error::invalid("schedule date outside supported range"))?;
+                .tomorrow()
+                .map_err(|_| Error::invalid("schedule date outside supported range"))?;
             days_without_occurrence += 1;
         }
         Err(Error::invalid(
@@ -168,8 +245,8 @@ pub enum OccurrenceDisposition {
 /// Eligibility at admission time, not proof of dispatch. The caller must hold
 /// the app/trigger transaction lock and record the result with its occurrence ID.
 pub fn disposition(
-    due: DateTime<Utc>,
-    now: DateTime<Utc>,
+    due: Timestamp,
+    now: Timestamp,
     enabled: bool,
     command_active: bool,
 ) -> OccurrenceDisposition {
@@ -177,7 +254,7 @@ pub fn disposition(
         OccurrenceDisposition::Disabled
     } else if due > now {
         OccurrenceDisposition::NotDue
-    } else if now.signed_duration_since(due) > Duration::seconds(60) {
+    } else if now.duration_since(due) > SignedDuration::from_secs(60) {
         OccurrenceDisposition::Missed
     } else if command_active {
         OccurrenceDisposition::Busy
@@ -189,21 +266,26 @@ pub fn disposition(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn utc(value: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(value)
-            .unwrap()
-            .with_timezone(&Utc)
+    fn utc(value: &str) -> Timestamp {
+        parse_rfc3339(value).unwrap()
     }
     #[test]
     fn numeric_syntax_and_validation() {
         assert!(
             Schedule::parse("* * * * *", "UTC")
                 .unwrap()
-                .next(DateTime::<Utc>::MAX_UTC, 1)
+                .next(Timestamp::MAX, 1)
+                .is_err()
+        );
+        assert!(
+            Schedule::parse("* * * * *", "UTC")
+                .unwrap()
+                .next(Timestamp::MIN, 1)
                 .is_err()
         );
         let schedule = Schedule::parse("  5/20  8-10 * * 1,3,5 ", "UTC").unwrap();
         assert_eq!(schedule.expression, "5/20 8-10 * * 1,3,5");
+        assert_eq!(schedule.timezone_name(), "UTC");
         assert_eq!(
             schedule.next(utc("2026-10-05T08:05:00Z"), 3).unwrap(),
             vec![
@@ -235,12 +317,37 @@ mod tests {
             );
         }
         assert!(Schedule::parse("* * * * *", "Invalid/Zone").is_err());
+        assert!(Schedule::parse("* * * * *", "america/new_york").is_err());
         assert!(
             Schedule::parse("0 0 30 2 *", "UTC")
                 .unwrap()
                 .next(utc("2026-01-01T00:00:00Z"), 1)
                 .is_err()
         );
+    }
+    #[test]
+    fn rfc3339_parsing_and_formatting_preserve_wire_contract() {
+        let ny = Schedule::parse("30 1 * * *", "America/New_York").unwrap();
+        let ts = parse_rfc3339("2026-11-01T05:30:00Z").unwrap();
+        assert_eq!(format_rfc3339_utc(ts), "2026-11-01T05:30:00+00:00");
+        assert_eq!(
+            format_rfc3339_in_tz(ts, &ny.timezone),
+            "2026-11-01T01:30:00-04:00"
+        );
+        assert_eq!(format_rfc3339_secs_z(ts), "2026-11-01T05:30:00Z");
+        let frac = parse_rfc3339("2026-11-01T05:30:00.123456+00:00").unwrap();
+        assert_eq!(format_rfc3339_secs_z(frac), "2026-11-01T05:30:00Z");
+        assert!(parse_rfc3339("2026-11-01 05:30:00+00:00").is_ok());
+        for bad in [
+            "2026-11-01",
+            "2026-11-01T05:30:00",
+            "2026-11-01T05:30Z",
+            "2026-11-01T05:30:00+00",
+            "2026-11-01T05:30:00Z[UTC]",
+            "2026-11-01T05:30:00.Z",
+        ] {
+            assert!(parse_rfc3339(bad).is_err(), "accepted {bad}");
+        }
     }
     #[test]
     fn dst_gaps_skip_and_folds_use_only_earlier_instant() {
@@ -301,11 +408,11 @@ mod tests {
             OccurrenceDisposition::Dispatch
         );
         assert_eq!(
-            disposition(due, due + Duration::seconds(60), true, false),
+            disposition(due, due + SignedDuration::from_secs(60), true, false),
             OccurrenceDisposition::Dispatch
         );
         assert_eq!(
-            disposition(due, due + Duration::seconds(61), true, false),
+            disposition(due, due + SignedDuration::from_secs(61), true, false),
             OccurrenceDisposition::Missed
         );
         assert_eq!(
@@ -317,7 +424,7 @@ mod tests {
             OccurrenceDisposition::Disabled
         );
         assert_eq!(
-            disposition(due, due - Duration::seconds(1), true, false),
+            disposition(due, due - SignedDuration::from_secs(1), true, false),
             OccurrenceDisposition::NotDue
         );
     }
