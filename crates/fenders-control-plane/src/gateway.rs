@@ -137,8 +137,8 @@ struct Written {
         String,
         Option<(crate::shares::Limits, crate::shares::Limits)>,
     )>,
-    /// Leases that were not there to be taken from.
-    lost: Vec<crate::lease::Key>,
+    /// Leases that were not there to be taken from: `(key, period)`.
+    lost: Vec<(crate::lease::Key, String)>,
     /// What each lease asked for was granted: the key, the bytes granted
     /// and the bytes asked.
     granted: Vec<(crate::lease::Key, i64, i64)>,
@@ -426,11 +426,19 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
         // Leases the operator recalled give back what is not reserved.
-        let recalled = self.answer_recalls(&mut tx).await?;
+        let (recalled_tenants, recalled) = self.answer_recalls(&mut tx).await?;
         // Taken once the lock is held: a record's times are written as how
         // long ago they were, by the database's clock.
         let mut batch = self.gateway.take();
         batch.leases = self.gateway.budgets.take(&period, closing);
+        if !recalled_tenants.is_empty() {
+            // Do not immediately re-lease bytes for a tenant whose leases were
+            // just recalled in this same flush.
+            batch
+                .leases
+                .asks
+                .retain(|(key, _)| !recalled_tenants.contains(&key.0));
+        }
         batch.active = self.gateway.gates.take_active();
         batch.renewed = self.gateway.renewals.take();
         if self.serves == crate::store::Serves::Edge && !closing {
@@ -450,8 +458,8 @@ impl Store {
             return Err(error.into());
         }
         let budgets = &self.gateway.budgets;
-        for key in &written.lost {
-            budgets.lost(key);
+        for (key, lost_period) in &written.lost {
+            budgets.lost(key, lost_period);
         }
         for (key, granted, asked) in &written.granted {
             budgets.granted(key, &period, *granted, *asked);
@@ -467,9 +475,12 @@ impl Store {
     }
 
     /// Gives back what this session's recalled leases hold unreserved, in
-    /// memory and in `tx`. What was taken, to be put back if `tx` is not
-    /// committed.
-    async fn answer_recalls(&self, tx: &mut Tx) -> Result<Vec<(crate::lease::Key, String, i64)>> {
+    /// memory and in `tx`. Returns the recalled tenant IDs and what was taken
+    /// (to be put back if `tx` is not committed).
+    async fn answer_recalls(
+        &self,
+        tx: &mut Tx,
+    ) -> Result<(Vec<String>, Vec<(crate::lease::Key, String, i64)>)> {
         use crate::db::rows;
         let mut tenants: Vec<String> = rows(tx,"UPDATE gateway_transfer_leases SET recalled=false WHERE session_id=$1 AND recalled RETURNING tenant_id",args![self.gateway.session()]).await?
             .iter()
@@ -487,7 +498,7 @@ impl Store {
                 return Err(error);
             }
         }
-        Ok(withheld)
+        Ok((tenants, withheld))
     }
 
     /// Recalls the leases other processes hold of `tenant`'s transfer
@@ -756,11 +767,17 @@ impl Store {
         enough: impl Fn(crate::shares::Limits) -> bool,
     ) -> Option<crate::shares::Limits> {
         let until = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let max_connections = crate::websocket::MAX_PER_WORKSPACE as i64;
         loop {
+            let share = self.gateway.shares.of(tenant)?;
             let room = self.gateway.shares.room_of(tenant)?;
-            if room.concurrent < 1 && room.per_minute < 1
-                || self.gateway.outage.down_for().is_some()
-            {
+            let potential = crate::shares::Limits {
+                concurrent: concurrent.min(share.concurrent.saturating_add(room.concurrent)),
+                per_minute: per_minute.min(share.per_minute.saturating_add(room.per_minute)),
+                connections: max_connections
+                    .min(share.connections.saturating_add(room.connections)),
+            };
+            if !enough(potential) || self.gateway.outage.down_for().is_some() {
                 return None;
             }
             if tokio::time::Instant::now() >= until {
@@ -829,37 +846,96 @@ impl Store {
     /// back comes off them too; and each lease that is short of its size
     /// is granted what the allowance has for it.
     async fn write_leases(&self, tx: &mut Tx, taken: &crate::lease::Taken) -> Result<Written> {
-        use crate::db::rows;
+        use crate::db::{rows, s};
+        use std::collections::HashSet;
         let session = self.gateway.session();
         let mut written = Written::default();
         const LEASE: &str =
             "(tenant_id text,project_id text,period date,bytes bigint,requests bigint)";
-        if !taken.used.is_empty() {
-            let used: Vec<Value> = taken.used.iter().map(|used| json!({"tenant_id":used.key.0,"project_id":used.key.1,"period":used.period,"bytes":used.bytes,"requests":used.requests})).collect();
-            exec(tx,&format!("INSERT INTO traffic_usage(tenant_id,project_id,period,bytes,requests)
-                SELECT tenant_id,project_id,period,bytes,requests FROM jsonb_to_recordset($1) AS u{LEASE}
-                ON CONFLICT(tenant_id,project_id,period) DO UPDATE SET bytes=traffic_usage.bytes+excluded.bytes,requests=traffic_usage.requests+excluded.requests"),args![Value::Array(used)]).await?;
-        }
-        // Off the leases: what was used, and what is given back.
-        let mut off: Vec<Value> = taken.used.iter().filter(|used| used.bytes > 0).map(|used| json!({"tenant_id":used.key.0,"project_id":used.key.1,"period":used.period,"bytes":used.bytes})).collect();
-        off.extend(taken.gives.iter().map(|(key, period, bytes)| json!({"tenant_id":key.0,"project_id":key.1,"period":period,"bytes":bytes})));
-        if !off.is_empty() {
-            let found = rows(tx,&format!("UPDATE gateway_transfer_leases l SET held_bytes=GREATEST(0,l.held_bytes-u.bytes),updated=clock_timestamp()
-                FROM (SELECT tenant_id,project_id,period,sum(bytes)::bigint bytes FROM jsonb_to_recordset($2) AS u{LEASE} GROUP BY tenant_id,project_id,period) u
-                WHERE l.session_id=$1 AND l.tenant_id=u.tenant_id AND l.project_id=u.project_id AND l.period=u.period
-                RETURNING l.tenant_id,l.project_id,l.period::text AS period"),args![session,Value::Array(off)]).await?;
-            // A lease that is not there was charged as a dead session's:
-            // this process did not flush for too long.
-            for used in taken.used.iter().filter(|used| used.bytes > 0) {
-                if !found.iter().any(|row| {
-                    row["tenant_id"] == used.key.0
-                        && row["project_id"] == used.key.1
-                        && row["period"] == used.period
-                }) {
-                    written.lost.push(used.key.clone());
-                }
+        // Reconcile every in-memory lease against what is actually live in
+        // `gateway_transfer_leases` before crediting usage or taking bytes off.
+        // If this session was declared dead by `reconcile_dead_sessions()`, its
+        // lease rows were already conservatively billed in full; we must drop
+        // those leases in memory even when `used`/`gives` are empty, and must
+        // not double-charge bytes already conservatively billed.
+        let live: HashSet<(String, String, String)> = if !taken.held.is_empty()
+            || !taken.used.is_empty()
+            || !taken.gives.is_empty()
+        {
+            rows(
+                    tx,
+                    "SELECT tenant_id,project_id,period::text AS period FROM gateway_transfer_leases WHERE session_id=$1",
+                    args![session],
+                )
+                .await?
+                .into_iter()
+                .map(|row| {
+                    (
+                        s(&row["tenant_id"]).to_owned(),
+                        s(&row["project_id"]).to_owned(),
+                        s(&row["period"]).to_owned(),
+                    )
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let mut lost_set: HashSet<(crate::lease::Key, String)> = HashSet::new();
+        for (key, period) in &taken.held {
+            if !live.contains(&(key.0.clone(), key.1.clone(), period.clone())) {
+                lost_set.insert((key.clone(), period.clone()));
             }
         }
+        if !taken.used.is_empty() {
+            let mut used_rows = Vec::with_capacity(taken.used.len());
+            for used in &taken.used {
+                let is_live =
+                    live.contains(&(used.key.0.clone(), used.key.1.clone(), used.period.clone()));
+                if used.bytes > 0 && !is_live {
+                    lost_set.insert((used.key.clone(), used.period.clone()));
+                }
+                let bill_bytes = if is_live { used.bytes } else { 0 };
+                if bill_bytes != 0 || used.requests != 0 {
+                    used_rows.push(json!({
+                        "tenant_id": used.key.0,
+                        "project_id": used.key.1,
+                        "period": used.period,
+                        "bytes": bill_bytes,
+                        "requests": used.requests
+                    }));
+                }
+            }
+            if !used_rows.is_empty() {
+                exec(tx,&format!("INSERT INTO traffic_usage(tenant_id,project_id,period,bytes,requests)
+                    SELECT tenant_id,project_id,period,bytes,requests FROM jsonb_to_recordset($1) AS u{LEASE}
+                    ON CONFLICT(tenant_id,project_id,period) DO UPDATE SET bytes=traffic_usage.bytes+excluded.bytes,requests=traffic_usage.requests+excluded.requests"),args![Value::Array(used_rows)]).await?;
+            }
+        }
+        // Off the leases: what was used against live leases, and what is given back.
+        let mut off: Vec<Value> = taken
+            .used
+            .iter()
+            .filter(|used| {
+                used.bytes > 0
+                    && live.contains(&(used.key.0.clone(), used.key.1.clone(), used.period.clone()))
+            })
+            .map(|used| json!({"tenant_id":used.key.0,"project_id":used.key.1,"period":used.period,"bytes":used.bytes}))
+            .collect();
+        off.extend(
+            taken
+                .gives
+                .iter()
+                .filter(|(key, period, _)| {
+                    live.contains(&(key.0.clone(), key.1.clone(), period.clone()))
+                })
+                .map(|(key, period, bytes)| json!({"tenant_id":key.0,"project_id":key.1,"period":period,"bytes":bytes})),
+        );
+        if !off.is_empty() {
+            exec(tx,&format!("UPDATE gateway_transfer_leases l SET held_bytes=GREATEST(0,l.held_bytes-u.bytes),updated=clock_timestamp()
+                FROM (SELECT tenant_id,project_id,period,sum(bytes)::bigint bytes FROM jsonb_to_recordset($2) AS u{LEASE} GROUP BY tenant_id,project_id,period) u
+                WHERE l.session_id=$1 AND l.tenant_id=u.tenant_id AND l.project_id=u.project_id AND l.period=u.period"),args![session,Value::Array(off)]).await?;
+        }
+        written.lost = lost_set.into_iter().collect();
         for (key, period) in &taken.returns {
             exec(tx,"DELETE FROM gateway_transfer_leases WHERE session_id=$1 AND tenant_id=$2 AND project_id=$3 AND period=$4::date",args![session,key.0,key.1,period]).await?;
         }

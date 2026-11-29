@@ -491,12 +491,17 @@ impl Store {
             let Some((share, room)) = self.retake_share(tenant, None).await else {
                 return false;
             };
-            if share.concurrent > self.gateway.gates.in_flight_of(tenant) as i64
-                && share.per_minute > self.http_rates.count(tenant)
-            {
+            let in_flight = self.gateway.gates.in_flight_of(tenant) as i64;
+            let per_minute = self.http_rates.count(tenant);
+            let need_concurrent = share.concurrent <= in_flight;
+            let need_per_minute = share.per_minute <= per_minute;
+            if !need_concurrent && !need_per_minute {
                 return true;
             }
-            if room.concurrent < 1 && room.per_minute < 1 || tokio::time::Instant::now() >= until {
+            if (need_concurrent && room.concurrent < 1)
+                || (need_per_minute && room.per_minute < 1)
+                || tokio::time::Instant::now() >= until
+            {
                 return false;
             }
             tokio::time::sleep(crate::shares::RETAKE).await;

@@ -186,6 +186,7 @@ impl Store {
         for item in &items {
             for key in [
                 "gateway_bytes",
+                "gateway_conservative_bytes",
                 "gateway_requests",
                 "outbound_accounted_bytes",
                 "outbound_conservative_bytes",

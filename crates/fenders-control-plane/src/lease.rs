@@ -139,6 +139,9 @@ pub struct Used {
 pub struct Taken {
     /// To add to `traffic_usage` and take off the leases.
     pub used: Vec<Used>,
+    /// Leases this process believes it holds in the database (`available + reserved > 0`),
+    /// to be reconciled against `gateway_transfer_leases` on every flush.
+    pub held: Vec<(Key, String)>,
     /// Leases to bring to their size: the key and how much to ask for.
     pub asks: Vec<(Key, i64)>,
     /// Bytes of leases to give back: of ones that are idle.
@@ -303,10 +306,16 @@ impl Budgets {
             } else if budget.available >= need {
                 budget.draw(budget.available)
             } else {
+                let deficit = need.saturating_sub(budget.available);
                 return Pass::Short {
                     key: flight.key.clone(),
                     need,
-                    want: (budget.size().max(block) - budget.available).min(MOST),
+                    want: budget
+                        .size()
+                        .max(block)
+                        .saturating_sub(budget.available)
+                        .min(MOST)
+                        .max(deficit),
                 };
             };
             flight.reserved += drawn;
@@ -420,6 +429,9 @@ impl Budgets {
                 budget.drew.pop_front();
             }
             budget.exhausted = false;
+            if budget.available + budget.reserved > 0 {
+                taken.held.push((key.clone(), budget.period.clone()));
+            }
             if budget.reserved == 0 && (closing || budget.active.elapsed() >= IDLE) {
                 // Given back, and forgotten by the flush after the one that
                 // gave it back: this one may yet fail.
@@ -503,11 +515,13 @@ impl Budgets {
         }
     }
 
-    /// The lease of `key` is not in the database any more: a process that
-    /// did not flush for too long is taken for gone, and its leases were
-    /// charged. What is reserved has to be leased again.
-    pub fn lost(&self, key: &Key) {
-        if let Some(budget) = self.lock().budgets.get_mut(key) {
+    /// The lease of `key` for `period` is not in the database any more: a
+    /// process that did not flush for too long is taken for gone, and its
+    /// leases were charged. What is reserved has to be leased again.
+    pub fn lost(&self, key: &Key, period: &str) {
+        if let Some(budget) = self.lock().budgets.get_mut(key)
+            && budget.period == period
+        {
             budget.available = -budget.reserved;
         }
     }
@@ -764,5 +778,31 @@ mod tests {
         assert_eq!(again.returns, vec![(key(), "2026-11-01".to_owned())]);
         assert_eq!(again.used[0].period, "2026-11-01");
         assert_eq!(again.used[0].bytes, 7);
+    }
+
+    #[test]
+    fn negative_available_beyond_most_requests_enough_to_cover_deficit() {
+        let budgets = Budgets::default();
+        // Reserve more than MOST across concurrent requests, then lose the lease.
+        let count = (MOST / BLOCK) + 4;
+        budgets.granted(&key(), "2026-11-01", count * BLOCK, count * BLOCK);
+        for i in 0..count {
+            budgets.take_off(&format!("r{i}"), &key(), true);
+        }
+        budgets.lost(&key(), "2026-11-01");
+        assert_eq!(
+            budgets.holds(&key()),
+            Some((-count * BLOCK, count * BLOCK, 0))
+        );
+        match budgets.pass("r0", Way::Out, BLOCK as usize + 1, u64::MAX) {
+            Pass::Short { need, want, .. } => {
+                assert_eq!(need, 1);
+                assert!(
+                    want >= count * BLOCK + need,
+                    "want ({want}) must cover full negative balance plus need"
+                );
+            }
+            other => panic!("expected Short, got {other:?}"),
+        }
     }
 }
