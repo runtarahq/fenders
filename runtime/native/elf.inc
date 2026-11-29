@@ -5,6 +5,7 @@ static int inherited_file(const char *argument) {
     if (strncmp(argument, "fd:", 3)) return -1;
     char *end; long fd = strtol(argument + 3, &end, 10);
     if (!argument[3] || *end || fd < 3 || fd > 1023 || fcntl((int)fd, F_GETFD) < 0) { fprintf(DIAGNOSTICS,"invalid inherited file: %s\n", argument); exit(2); }
+    fcntl((int)fd, F_SETFD, FD_CLOEXEC);
     return (int)fd;
 }
 static uint8_t *read_file(const char *path, size_t *size) {

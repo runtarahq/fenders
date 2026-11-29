@@ -631,6 +631,10 @@ int main(int argc,char **argv) {
     set_syscall_msrs(cpu);
     virtual_threads[0]=(struct virtual_thread){.cpu=cpu,.run=run,.tid=1};
     prepare_virtual_threads();
+    // All vCPUs are created and configured: the launcher no longer needs
+    // /dev/kvm or the VM handle while the guest runs.
+    close(vm_handle);vm_handle=-1;
+    close(kvm_handle);kvm_handle=-1;
     lifecycle_start();
     if(network_budget_enabled && control_fd<0){fprintf(DIAGNOSTICS,"egress budget requires control socket\n");return 2;}
     // Set up: from here the launcher only runs its guest.

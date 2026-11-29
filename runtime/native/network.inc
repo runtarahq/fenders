@@ -1,7 +1,15 @@
 // Outbound access fixed at launch: TCP destinations in FENDERS_TCP_ALLOW and
 // the DNS server. All connection state is protected by fd_lock. The guest
 // never receives the management control socket.
-static pthread_cond_t network_changed=PTHREAD_COND_INITIALIZER;
+static pthread_cond_t network_changed;
+static pthread_once_t network_changed_once=PTHREAD_ONCE_INIT;
+static void network_changed_init(void) {
+    pthread_condattr_t attr;
+    if(pthread_condattr_init(&attr) || pthread_condattr_setclock(&attr,CLOCK_MONOTONIC) || pthread_cond_init(&network_changed,&attr))
+        fail("network condvar");
+    pthread_condattr_destroy(&attr);
+}
+static void network_changed_ready(void) {pthread_once(&network_changed_once,network_changed_init);}
 // Lifetime bytes accepted by host sockets created for guest outbound traffic.
 // TLS records and DNS payloads count; ingress, file I/O, packet headers and
 // retransmissions do not. Protected by fd_lock, including snapshot reads.
@@ -18,11 +26,11 @@ static long network_account_tx(struct descriptor *desc,long count,size_t reserve
     if(desc->network) {
         pthread_mutex_lock(&fd_lock);
         if(count>0) {
-            if(UINT64_MAX-network_tx_bytes<(uint64_t)count)network_tx_measured=0;
+            if(UINT64_MAX-network_tx_bytes<(uint64_t)count)__atomic_store_n(&network_tx_measured,0,__ATOMIC_RELAXED);
             else if(network_tx_measured)__atomic_store_n(&network_tx_bytes,network_tx_bytes+(uint64_t)count,__ATOMIC_RELAXED);
         }
         network_tx_reserved-=reserved;
-        --network_tx_inflight;network_publish_locked();
+        __atomic_store_n(&network_tx_inflight,network_tx_inflight-1,__ATOMIC_RELAXED);network_publish_locked();
         pthread_mutex_unlock(&fd_lock);
     }
     return count;
