@@ -823,7 +823,10 @@ impl Agent {
             // extended under one lock, so applies running at once cannot both
             // take the last of the node's capacity. The admission is held
             // until the run is created, and so counted among the live ones.
-            let need = (n(&spec["cpu_percent"]), n(&spec["host_memory_mib"]) + 24);
+            let need = (
+                n(&spec["cpu_percent"]),
+                n(&spec["host_memory_mib"]) + fenders_node_protocol::model::WORKER_OVERHEAD_MIB,
+            );
             let _admitted = {
                 let mut admitting = lock(&self.admitting)?;
                 let (mut cpu, mut memory) = *admitting;
@@ -838,7 +841,10 @@ impl Agent {
                             Some(shape) => *shape,
                             None => {
                                 let (cpu, memory) = self.node.shape(id).unwrap_or((0, 0));
-                                let shape = (cpu, memory + 24);
+                                let shape = (
+                                    cpu,
+                                    memory + fenders_node_protocol::model::WORKER_OVERHEAD_MIB,
+                                );
                                 shapes.insert(id.to_owned(), shape);
                                 shape
                             }

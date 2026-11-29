@@ -6,7 +6,10 @@ pub const MAX_UPLOAD: usize = 16 * 1024 * 1024;
 pub const MAX_UPLOAD_CEILING: usize = 128 * 1024 * 1024;
 pub const HOST_CONFINEMENT: &str = "landlock6-seccomp-v2";
 pub const LOG_REDACTION: &str = "literal-v1";
-pub const WORKER_OVERHEAD_MIB: i64 = 24;
+pub const WORKER_OVERHEAD_MIB: i64 = 64;
+/// Minimum memory a node or workspace allowance must carry to host one smallest
+/// run (64 MiB VM + `WORKER_OVERHEAD_MIB`).
+pub const MIN_NODE_MEMORY_MIB: i64 = 64 + WORKER_OVERHEAD_MIB;
 
 pub fn uid() -> String {
     uuid::Uuid::new_v4().simple().to_string()

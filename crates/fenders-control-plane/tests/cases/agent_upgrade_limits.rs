@@ -249,7 +249,7 @@ impl Limits {
             .sum();
         assert!(
             used_cpu + 100 > 200
-                && used_memory + 88 <= 1024
+                && used_memory + 64 + fenders_node_protocol::model::WORKER_OVERHEAD_MIB <= 1024
                 && self.reservations.as_array().unwrap().len() < 4
         );
         let queued = l.create(&uid(),json!({"artifact_id":http_artifact,"mode":"http","cpu_percent":100,"lifetime_seconds":180})).await;

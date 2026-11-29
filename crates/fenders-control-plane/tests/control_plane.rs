@@ -981,7 +981,7 @@ async fn app_manual_runs_require_explicit_events_and_track_observed_outcomes() {
             .usage(&viewer, &l.tenant, Some(&l.project))
             .await
             .unwrap()["reserved"],
-        json!({"cpu_percent":25,"memory_mib":88,"instances":1})
+        json!({"cpu_percent":25,"memory_mib":64 + WORKER_OVERHEAD_MIB,"instances":1})
     );
     assert_eq!(
         l.store

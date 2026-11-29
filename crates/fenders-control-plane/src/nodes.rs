@@ -86,7 +86,11 @@ impl Store {
             ));
         }
         integer(&value["cpu_percent"], 1, 1000000)?;
-        integer(&value["memory_mib"], 88, 100000000)?;
+        integer(
+            &value["memory_mib"],
+            fenders_node_protocol::model::MIN_NODE_MEMORY_MIB,
+            100000000,
+        )?;
         integer(&value["instances"], 1, 100000)?;
         validate_runtime_digest(&value["egress_budget_launcher"])?;
         let budget = get(&value, "egress_budget_required", json!(false));
@@ -171,7 +175,11 @@ impl Store {
         // below what is placed stops nothing; nothing more is placed.
         for (field, least, most) in [
             ("cpu_percent", 1, 1000000),
-            ("memory_mib", 88, 100000000),
+            (
+                "memory_mib",
+                fenders_node_protocol::model::MIN_NODE_MEMORY_MIB,
+                100000000,
+            ),
             ("instances", 1, 100000),
         ] {
             if let Some(v) = value.get(field) {

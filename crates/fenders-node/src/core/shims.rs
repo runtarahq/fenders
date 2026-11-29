@@ -248,19 +248,23 @@ fn is_run_id(name: &str) -> bool {
 }
 
 /// Host memory counted for a run beyond its VM's: its shim and launcher.
-const RUN_OVERHEAD_MIB: i64 = 24;
+/// Matches `fenders_node_protocol::model::WORKER_OVERHEAD_MIB` so cgroup
+/// `memory.max` never exceeds reserved admission capacity.
+const RUN_OVERHEAD_MIB: i64 = fenders_node_protocol::model::WORKER_OVERHEAD_MIB;
 
-/// The CPU time a run's shim may use in each 100 ms beyond its VM's share.
-const SHIM_CPU_USEC: u64 = 50_000;
+/// Extra CPU time (per 100 ms period) for the run's shim beyond its VM's share,
+/// proportionally bounded to avoid unbounded CPU overcommit across many small runs.
+fn shim_cpu_usec(cpu_percent: i64) -> u64 {
+    ((cpu_percent.max(1) as u64) * 250).clamp(5_000, 25_000)
+}
 /// The limits on a run's cgroup, which holds its shim and its VM.
 fn run_limits(host_memory_mib: i64, cpu_percent: i64) -> [(&'static str, String); 5] {
     // The run as a whole: the VM's memory and the shim's own.
-    let host = host_memory_mib.max(32) as u64 + 64;
+    let host = host_memory_mib.max(32) as u64 + RUN_OVERHEAD_MIB as u64;
     // Its CPU likewise: the VM's share, which the shim sets on the VM's
-    // leaf, and half a CPU for the shim's own work (the run's output, its
-    // requests, its calls). Without it the shim's threads ran unthrottled,
-    // on a uid the guest's work drives.
-    let cpu = (cpu_percent.max(1) as u64) * 1000 + SHIM_CPU_USEC;
+    // leaf, plus a proportionally bounded headroom for the shim's own work
+    // (the run's output, its requests, its calls).
+    let cpu = (cpu_percent.max(1) as u64) * 1000 + shim_cpu_usec(cpu_percent);
     [
         ("memory.max", (host * 1024 * 1024).to_string()),
         ("memory.swap.max", "0".into()),
@@ -1494,15 +1498,25 @@ mod tests {
     #[test]
     fn a_runs_cgroup_limits_its_shim_as_well_as_its_vm() {
         let limits: std::collections::HashMap<_, _> = run_limits(256, 100).into_iter().collect();
-        // The VM's whole CPU and half a CPU for the shim, of a 100 ms period:
-        // never without a limit, which is what "max" would be.
-        assert_eq!(limits["cpu.max"], "150000 100000");
-        assert_eq!(limits["memory.max"], ((256 + 64) * 1024 * 1024).to_string());
+        // The VM's whole CPU plus proportionally bounded headroom for the shim,
+        // of a 100 ms period: never without a limit, which is what "max" would be.
+        assert_eq!(limits["cpu.max"], "125000 100000");
+        assert_eq!(
+            limits["memory.max"],
+            ((256 + RUN_OVERHEAD_MIB) * 1024 * 1024).to_string()
+        );
         assert_eq!(limits["memory.swap.max"], "0");
         assert_eq!(limits["memory.oom.group"], "1");
         assert_eq!(limits["pids.max"], "64");
+        // Small runs get proportionally smaller shim CPU headroom (5–6.25%).
+        assert_eq!(run_limits(64, 25)[3].1, "31250 100000");
         // The least a run is given still has both.
-        assert_eq!(run_limits(0, 0)[3].1, "51000 100000");
+        assert_eq!(run_limits(0, 0)[3].1, "6000 100000");
+        // Admission overhead and cgroup memory ceiling stay reconciled.
+        assert_eq!(
+            RUN_OVERHEAD_MIB,
+            fenders_node_protocol::model::WORKER_OVERHEAD_MIB
+        );
     }
 
     #[test]

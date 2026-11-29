@@ -232,7 +232,10 @@ fn entry() -> Result<()> {
             unsafe { fenders_node::activation::take_listener(fd, &args.host, args.port) }
         })
         .transpose()?;
-    if !(1..=256).contains(&args.max_instances) || args.cpu_percent < 1 || args.memory_mib < 88 {
+    if !(1..=256).contains(&args.max_instances)
+        || args.cpu_percent < 1
+        || args.memory_mib < fenders_node_protocol::model::MIN_NODE_MEMORY_MIB
+    {
         return Err(Error::invalid("invalid node capacity"));
     }
     // Validate TLS and take exclusive, candidate-bound ownership before Node
