@@ -353,3 +353,24 @@ async fn later_deployment_operations_do_not_retain_inputs_from_every_old_revisio
     assert!(row(&l, &ids[1]).await["inputs_retired_at"].is_null());
     l.finish().await;
 }
+
+#[tokio::test]
+async fn execution_input_retention_retires_settled_closed_egress_budgets() {
+    let l = Lab::new().await;
+    let ids = seed(&l, 3).await;
+    let node = l.node("egress-node").await;
+    // Closed with held_bytes=0 is settled and eligible for retirement.
+    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'closed',100,0)")
+        .bind(&ids[0]).bind(&l.tenant).bind(&l.project).bind(s(&node["id"])).execute(&l.store.pool).await.unwrap();
+    // Closed with non-zero held_bytes must remain retained.
+    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'closed',100,5)")
+        .bind(&ids[1]).bind(&l.tenant).bind(&l.project).bind(s(&node["id"])).execute(&l.store.pool).await.unwrap();
+    // Active with held_bytes=0 must remain retained.
+    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'active',100,0)")
+        .bind(&ids[2]).bind(&l.tenant).bind(&l.project).bind(s(&node["id"])).execute(&l.store.pool).await.unwrap();
+    retire(&l).await;
+    assert!(row(&l, &ids[0]).await["inputs_retired_at"].is_string());
+    assert!(row(&l, &ids[1]).await["inputs_retired_at"].is_null());
+    assert!(row(&l, &ids[2]).await["inputs_retired_at"].is_null());
+    l.finish().await;
+}
