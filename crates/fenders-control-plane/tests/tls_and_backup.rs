@@ -2027,3 +2027,330 @@ fn pki_refuses_overwrite() {
     assert!(pki::create(root.path(), &names).is_err());
     assert!(Path::new(root.path()).join("ca.key").is_file());
 }
+
+#[tokio::test]
+async fn restore_fences_edges_leases_shares_observations_candidates_and_increments_once() {
+    let dsn = std::env::var("FENDERS_TEST_DATABASE_URL").expect("set dedicated test database URL");
+    let admin = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let source_name = format!("fd_rust_edge_src_{}", uid());
+    let destination_name = format!("fd_rust_edge_dst_{}", uid());
+    for name in [&source_name, &destination_name] {
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+    let url = |name: &str| {
+        let mut u = url::Url::parse(&dsn).unwrap();
+        u.set_path(name);
+        u.to_string()
+    };
+    let source_dsn = url(&source_name);
+    let target_dsn = url(&destination_name);
+    let root = tempfile::tempdir().unwrap();
+    let source = Store::connect(&source_dsn, &root.path().join("source"))
+        .await
+        .unwrap();
+    source.migrate().await.unwrap();
+    let token = std::fs::read_to_string(source.bootstrap().await.unwrap()).unwrap();
+    let operator = source.authenticate(&token).await.unwrap();
+    let tenant = source
+        .create_tenant(
+            &operator,
+            serde_json::from_value(json!({
+                "name": "edge-fence",
+                "allowance": {
+                    "cpu_percent": 200,
+                    "memory_mib": 2048,
+                    "instances": 4,
+                    "storage_bytes": 10000000,
+                    "transfer_bytes": 10000000
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let t = tenant["id"].as_str().unwrap();
+    let p = source.projects(&operator, t).await.unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let artifact = source
+        .upload(&operator, t, &p, b"\0asm\x0d\0\x01\0")
+        .await
+        .unwrap();
+    let node = source
+        .register_node(
+            &operator,
+            json!({
+                "name": "edge-fence-worker",
+                "cert_sha256": digest("edge-fence-worker"),
+                "endpoint": "https://node.example:9443",
+                "backend": "wasm",
+                "architecture": "x86_64",
+                "runtime": fenders_control_plane::artifacts::RUNTIME,
+                "cpu_percent": 200,
+                "memory_mib": 2048,
+                "instances": 4
+            }),
+        )
+        .await
+        .unwrap();
+    let node_id = node["id"].as_str().unwrap();
+    source
+        .heartbeat(
+            node_id,
+            json!({"boot_id": "boot-1", "reports": [], "confinement": HOST_CONFINEMENT}),
+        )
+        .await
+        .unwrap();
+    let job = source
+        .claim_component(node_id, json!({"boot_id": "boot-1"}))
+        .await
+        .unwrap();
+    source
+        .component_result(
+            node_id,
+            artifact["id"].as_str().unwrap(),
+            job["job"]["generation"].as_i64().unwrap(),
+            json!({
+                "boot_id": "boot-1",
+                "inspection": {
+                    "format_version": 1,
+                    "runtime": fenders_control_plane::artifacts::RUNTIME,
+                    "digest": artifact["digest"],
+                    "bytes": 8,
+                    "command": true,
+                    "http": true,
+                    "imports": [],
+                    "exports": []
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let app = source
+        .create_app(
+            &operator,
+            t,
+            &p,
+            json!({
+                "name": "edge-app",
+                "artifact_id": artifact["id"],
+                "configuration": {"size": "s"},
+                "triggers": {"http": {"domain": "apps.test"}}
+            }),
+            "create-edge-app",
+        )
+        .await
+        .unwrap();
+    let app_id = app["resource_id"].as_str().unwrap();
+    source.schedule().await.unwrap();
+    let execs = source
+        .resources(&operator, t, &p, "executions", None)
+        .await
+        .unwrap();
+    let exec_id = execs[0]["id"].as_str().unwrap();
+    let exec_gen_before: i64 = sqlx::query_scalar("SELECT generation FROM executions WHERE id=$1")
+        .bind(exec_id)
+        .fetch_one(&source.pool)
+        .await
+        .unwrap();
+    let app_rev_before: i64 = sqlx::query_scalar("SELECT revision FROM apps WHERE id=$1")
+        .bind(app_id)
+        .fetch_one(&source.pool)
+        .await
+        .unwrap();
+    let app_http_gen_before: i32 =
+        sqlx::query_scalar("SELECT generation FROM app_http WHERE app_id=$1")
+            .bind(app_id)
+            .fetch_one(&source.pool)
+            .await
+            .unwrap();
+    let policy_rev_before: i64 =
+        sqlx::query_scalar("SELECT revision FROM public_egress_policy WHERE singleton")
+            .fetch_one(&source.pool)
+            .await
+            .unwrap();
+    // Set candidate_execution_id / candidate_until on app_http.
+    sqlx::query("UPDATE app_http SET candidate_execution_id=$1, candidate_until=now()+interval '5 minutes' WHERE app_id=$2")
+        .bind(exec_id)
+        .bind(app_id)
+        .execute(&source.pool)
+        .await
+        .unwrap();
+    // Register an edge, assign app_edges, and populate gateway state.
+    let edge_pin = digest("edge-a");
+    let edge = source
+        .register_edge_keyed(
+            &operator,
+            json!({
+                "name": "edge-a",
+                "cert_sha256": edge_pin,
+                "endpoint": "https://127.0.0.1:9095"
+            }),
+            Some("reg-edge-a"),
+        )
+        .await
+        .unwrap();
+    let edge_id = edge["id"].as_str().unwrap();
+    let session_id = uid();
+    sqlx::query("INSERT INTO app_edges(app_id, edge_id) VALUES($1, $2)")
+        .bind(app_id)
+        .bind(edge_id)
+        .execute(&source.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO gateway_sessions(id, edge_id) VALUES($1, $2)")
+        .bind(&session_id)
+        .bind(edge_id)
+        .execute(&source.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO edge_limit_shares(session_id, tenant_id, concurrent, per_minute, connections) VALUES($1, $2, 10, 60, 10)")
+        .bind(&session_id)
+        .bind(t)
+        .execute(&source.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO gateway_observations(session_id, key, kind, ready, busy) VALUES($1, $2, 'app', true, false)")
+        .bind(&session_id)
+        .bind(app_id)
+        .execute(&source.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO gateway_transfer_leases(session_id, tenant_id, project_id, period, held_bytes) VALUES($1, $2, $3, date_trunc('month', now() AT TIME ZONE 'UTC')::date, 4096)")
+        .bind(&session_id)
+        .bind(t)
+        .bind(&p)
+        .execute(&source.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO ingress_reservations(id, tenant_id, project_id, period, bytes, execution_id) VALUES($1, $2, $3, date_trunc('month', now() AT TIME ZONE 'UTC')::date, 512, $4)")
+        .bind(uid())
+        .bind(t)
+        .bind(&p)
+        .bind(exec_id)
+        .execute(&source.pool)
+        .await
+        .unwrap();
+
+    let key_path = root.path().join("backup.key");
+    backup::random_key(&key_path).unwrap();
+    let archive = root.path().join("edge-fence.backup");
+    backup::create(
+        &source_dsn,
+        &root.path().join("source"),
+        &archive,
+        &key_path,
+    )
+    .await
+    .unwrap();
+    backup::restore(
+        &target_dsn,
+        &root.path().join("restored"),
+        &archive,
+        &key_path,
+        backup::DEFAULT_LIMIT,
+    )
+    .await
+    .unwrap();
+
+    let target = Store::connect(&target_dsn, &root.path().join("restored"))
+        .await
+        .unwrap();
+    // Single increment checks (no duplicated fence.sql block).
+    let exec_gen_after: i64 = sqlx::query_scalar("SELECT generation FROM executions WHERE id=$1")
+        .bind(exec_id)
+        .fetch_one(&target.pool)
+        .await
+        .unwrap();
+    assert_eq!(exec_gen_after, exec_gen_before + 1);
+    let app_rev_after: i64 = sqlx::query_scalar("SELECT revision FROM apps WHERE id=$1")
+        .bind(app_id)
+        .fetch_one(&target.pool)
+        .await
+        .unwrap();
+    assert_eq!(app_rev_after, app_rev_before + 1);
+    let app_http_after: (i32, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT generation, candidate_execution_id, candidate_until::text FROM app_http WHERE app_id=$1",
+    )
+    .bind(app_id)
+    .fetch_one(&target.pool)
+    .await
+    .unwrap();
+    assert_eq!(app_http_after.0, app_http_gen_before + 1);
+    assert!(app_http_after.1.is_none());
+    assert!(app_http_after.2.is_none());
+    let policy_rev_after: i64 =
+        sqlx::query_scalar("SELECT revision FROM public_egress_policy WHERE singleton")
+            .fetch_one(&target.pool)
+            .await
+            .unwrap();
+    assert_eq!(policy_rev_after, policy_rev_before + 1);
+
+    // Edges and gateway ephemeral tables fenced immediately on restore.
+    let edge_row: (bool, bool, String, String) =
+        sqlx::query_as("SELECT deleted, draining, name, cert_sha256 FROM edges WHERE id=$1")
+            .bind(edge_id)
+            .fetch_one(&target.pool)
+            .await
+            .unwrap();
+    assert!(edge_row.0 && edge_row.1);
+    assert_eq!(edge_row.2, format!("deleted-{edge_id}"));
+    assert_eq!(edge_row.3, format!("deleted-{edge_id}"));
+    assert!(target.edge_named("edge-a").await.is_err());
+    let old_pin_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM edges WHERE cert_sha256=$1 AND NOT deleted)",
+    )
+    .bind(&edge_pin)
+    .fetch_one(&target.pool)
+    .await
+    .unwrap();
+    assert!(!old_pin_active);
+    for table in [
+        "app_edges",
+        "edge_limit_shares",
+        "gateway_observations",
+        "gateway_sessions",
+    ] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(&target.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "{table} must be cleared on restore");
+    }
+
+    // Activation conservatively settles gateway_transfer_leases + remaining ingress_reservations.
+    backup::activate(&target_dsn, true).await.unwrap();
+    let leases_left: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway_transfer_leases")
+        .fetch_one(&target.pool)
+        .await
+        .unwrap();
+    let res_left: i64 = sqlx::query_scalar("SELECT count(*) FROM ingress_reservations")
+        .fetch_one(&target.pool)
+        .await
+        .unwrap();
+    assert_eq!(leases_left, 0);
+    assert_eq!(res_left, 0);
+    let billed: (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(sum(bytes),0)::bigint, COALESCE(sum(conservative_bytes),0)::bigint FROM traffic_usage WHERE tenant_id=$1 AND project_id=$2",
+    )
+    .bind(t)
+    .bind(&p)
+    .fetch_one(&target.pool)
+    .await
+    .unwrap();
+    assert_eq!(billed, (4096 + 512, 4096 + 512));
+
+    source.pool.close().await;
+    target.pool.close().await;
+    for name in [&source_name, &destination_name] {
+        sqlx::query(&format!("DROP DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+    admin.close().await;
+}
