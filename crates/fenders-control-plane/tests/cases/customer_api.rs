@@ -3930,25 +3930,34 @@ async fn pagination_before_cursors_never_leak_foreign_tenant_or_project_rows() {
     let second_secret_id = s(&second_secret["id"]).to_owned();
     let missing = uid();
 
-    for (endpoint, foreign_id) in [
-        ("/v1/workspaces".to_owned(), victim_ws.as_str()),
+    for (auth, endpoint, foreign_id) in [
         (
+            attacker_token.as_str(),
+            "/v1/workspaces".to_owned(),
+            victim_ws.as_str(),
+        ),
+        (
+            attacker_token.as_str(),
             format!("/v1/workspaces/{}/projects", l.tenant),
             victim_project.as_str(),
         ),
         (
+            l.token.as_str(),
             format!("/v1/workspaces/{}/api-keys", l.tenant),
             victim_key_id.as_str(),
         ),
         (
+            attacker_token.as_str(),
             format!("/v1/workspaces/{}/projects/{}/secrets", l.tenant, l.project),
             victim_secret_id.as_str(),
         ),
         (
+            attacker_token.as_str(),
             format!("/v1/workspaces/{}/projects/{}/secrets", l.tenant, l.project),
             second_secret_id.as_str(),
         ),
         (
+            attacker_token.as_str(),
             format!(
                 "/v1/workspaces/{}/projects/{}/artifacts",
                 l.tenant, l.project
@@ -3958,7 +3967,7 @@ async fn pagination_before_cursors_never_leak_foreign_tenant_or_project_rows() {
     ] {
         let (st_foreign, body_foreign) = call(
             &l,
-            &attacker_token,
+            auth,
             "GET",
             &format!("{endpoint}?before={foreign_id}"),
             json!({}),
@@ -3967,7 +3976,7 @@ async fn pagination_before_cursors_never_leak_foreign_tenant_or_project_rows() {
         .await;
         let (st_missing, body_missing) = call(
             &l,
-            &attacker_token,
+            auth,
             "GET",
             &format!("{endpoint}?before={missing}"),
             json!({}),
@@ -4005,7 +4014,7 @@ async fn tenant_idempotency_key_cannot_block_operator_api_key_creation() {
         &tenant_token,
         "POST",
         &format!("/v1/workspaces/{}/projects/{}/secrets", l.tenant, l.project),
-        json!({"name":"squat","value":"v"}),
+        json!({"name":"squat","value":"tenant-secret-value"}),
         "shared-key-1",
     )
     .await;
@@ -4037,7 +4046,7 @@ async fn tenant_idempotency_key_cannot_block_operator_api_key_creation() {
         "shared-key-1",
     )
     .await;
-    assert_eq!(st2, StatusCode::CREATED, "{replay}");
+    assert_eq!(st2, StatusCode::OK, "{replay}");
     assert_eq!(replay["id"], first["id"]);
     assert_eq!(replay["replayed"], true);
     assert!(replay["token"].is_null());

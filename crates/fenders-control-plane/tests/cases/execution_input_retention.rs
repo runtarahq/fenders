@@ -360,13 +360,13 @@ async fn execution_input_retention_retires_settled_closed_egress_budgets() {
     let ids = seed(&l, 3).await;
     let node = l.node("egress-node").await;
     // Closed with held_bytes=0 is settled and eligible for retirement.
-    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'closed',100,0)")
+    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes,closure,closed_at) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'closed',100,0,'terminal-exact',now())")
         .bind(&ids[0]).bind(&l.tenant).bind(&l.project).bind(s(&node["id"])).execute(&l.store.pool).await.unwrap();
-    // Closed with non-zero held_bytes must remain retained.
-    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'closed',100,5)")
+    // Freezing with held_bytes>0 must remain retained.
+    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'freezing',100,100)")
         .bind(&ids[1]).bind(&l.tenant).bind(&l.project).bind(s(&node["id"])).execute(&l.store.pool).await.unwrap();
-    // Active with held_bytes=0 must remain retained.
-    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'active',100,0)")
+    // Active budget must remain retained.
+    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes,expires) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'active',100,100,now()+interval '1 minute')")
         .bind(&ids[2]).bind(&l.tenant).bind(&l.project).bind(s(&node["id"])).execute(&l.store.pool).await.unwrap();
     retire(&l).await;
     assert!(row(&l, &ids[0]).await["inputs_retired_at"].is_string());

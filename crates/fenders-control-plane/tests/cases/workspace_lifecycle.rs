@@ -52,6 +52,10 @@ async fn suspension_is_atomic_and_concurrent_retries_share_the_audit_receipt() {
         .await
         .unwrap();
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let receipts_before: i64 = sqlx::query_scalar("SELECT count(*) FROM operator_request_receipts")
+        .fetch_one(&l.store.pool)
+        .await
+        .unwrap();
     sqlx::raw_sql("CREATE FUNCTION deny_suspend_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='operator.suspend' THEN RAISE EXCEPTION 'fixture audit failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER deny_suspend_audit BEFORE INSERT ON audit FOR EACH ROW EXECUTE FUNCTION deny_suspend_audit();").execute(&l.store.pool).await.unwrap();
     assert_eq!(
         workspace_action(&l, &input).await.0,
@@ -67,7 +71,7 @@ async fn suspension_is_atomic_and_concurrent_retries_share_the_audit_receipt() {
         .fetch_one(&l.store.pool)
         .await
         .unwrap();
-    assert_eq!(receipts, 0);
+    assert_eq!(receipts, receipts_before);
     sqlx::query("DROP TRIGGER deny_suspend_audit ON audit")
         .execute(&l.store.pool)
         .await
@@ -452,16 +456,32 @@ async fn deleted_workspace_rejects_resume_keys_mutations_usage_and_audit() {
         .await
         .unwrap();
     let ws = s(&created["id"]).to_owned();
-    let suspended = l
-        .store
-        .workspace_lifecycle(
-            &l.operator,
-            &ws,
-            json!({"action":"suspend","reason":"retire","expected_revision":1}),
-            "suspend-doomed",
-        )
-        .await
-        .unwrap();
+    let call_lifecycle = |ws: String, key: String, body: Value| {
+        let store = l.store.clone();
+        let token = l.token.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/v1/workspaces/{ws}/lifecycle"))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("Idempotency-Key", key)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = api::router(store).oneshot(req).await.unwrap();
+            let status = resp.status();
+            let val: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 8192).await.unwrap()).unwrap();
+            (status, val)
+        }
+    };
+    let (st, suspended) = call_lifecycle(
+        ws.clone(),
+        "suspend-doomed".into(),
+        json!({"action":"suspend","reason":"retire","expected_revision":1}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{suspended}");
     assert_eq!(suspended["status"], "suspended");
     let rev = n(&suspended["revision"]);
     l.store
@@ -471,17 +491,13 @@ async fn deleted_workspace_rejects_resume_keys_mutations_usage_and_audit() {
 
     // Resume must fail with NOT_FOUND, even if given the old or bumped revision.
     for expected_revision in [rev, rev + 1] {
-        let err = l
-            .store
-            .workspace_lifecycle(
-                &l.operator,
-                &ws,
-                json!({"action":"resume","reason":"oops","expected_revision":expected_revision}),
-                &format!("resume-doomed-{expected_revision}"),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        let (status, _) = call_lifecycle(
+            ws.clone(),
+            format!("resume-doomed-{expected_revision}"),
+            json!({"action":"resume","reason":"oops","expected_revision":expected_revision}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     // Minting an API key, listing keys, updating allowance / HTTP limits,

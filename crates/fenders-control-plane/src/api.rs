@@ -969,7 +969,8 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
                 "cancel",
             ],
         ) => {
-            if !bytes.is_empty() {
+            if !bytes.is_empty() && serde_json::from_slice::<Value>(&bytes).ok() != Some(json!({}))
+            {
                 return Err(Error::invalid("cancelling a run takes no body"));
             }
             store

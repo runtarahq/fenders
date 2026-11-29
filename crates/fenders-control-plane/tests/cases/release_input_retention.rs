@@ -416,7 +416,7 @@ async fn release_input_retention_retires_when_executions_have_settled_closed_egr
         .bind(&exec_id).bind(&l.tenant).bind(&l.project).execute(&l.store.pool).await.unwrap();
     sqlx::query("INSERT INTO app_runs(id,tenant_id,project_id,app_id,release_id,execution_id,source,admission,created,admission_updated) VALUES($1,$2,$3,$4,$5,$6,'manual','admitted',now()-interval '40 days',now()-interval '40 days')")
         .bind(uid()).bind(&l.tenant).bind(&l.project).bind(&app).bind(&id).bind(&exec_id).execute(&l.store.pool).await.unwrap();
-    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'closed',100,0)")
+    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes,closure,closed_at) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'closed',100,0,'terminal-exact',now())")
         .bind(&exec_id).bind(&l.tenant).bind(&l.project).bind(s(&node["id"])).execute(&l.store.pool).await.unwrap();
     age(&l, &id).await;
     retire(&l).await;

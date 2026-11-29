@@ -1021,7 +1021,7 @@ async fn deleted_connections_release_names_and_do_not_exhaust_catalog_cap() {
     let (l, _, ca) = setup().await;
     let created = l
         .store
-        .create_external_endpoint(
+        .create_endpoint(
             &l.operator,
             &l.tenant,
             &l.project,
@@ -1047,7 +1047,7 @@ async fn deleted_connections_release_names_and_do_not_exhaust_catalog_cap() {
     // Reusing the name for a new HTTPS connection must succeed.
     let recreated = l
         .store
-        .create_external_endpoint(
+        .create_endpoint(
             &l.operator,
             &l.tenant,
             &l.project,
@@ -1066,7 +1066,7 @@ async fn deleted_connections_release_names_and_do_not_exhaust_catalog_cap() {
         .unwrap();
     let recreated_tcp = l
         .store
-        .create_external_endpoint(
+        .create_endpoint(
             &l.operator,
             &l.tenant,
             &l.project,
