@@ -160,7 +160,80 @@ fn ci_names_its_actions_by_commit_and_checks_advisories() {
         );
     }
     assert!(ci.contains("cargo audit --file"));
+    assert!(ci.contains("cargo install cargo-audit --version "));
     assert!(ci.contains("schedule:"));
+}
+
+#[test]
+fn scripts_pass_syntax_checks_and_release_rejects_untracked_files() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    for script in [
+        "scripts/release.sh",
+        "scripts/local_env.sh",
+        "scripts/build_demos.sh",
+        "scripts/update-version.sh",
+    ] {
+        let status = Command::new("bash")
+            .args(["-n", &repo_root.join(script).display().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script} failed bash -n");
+    }
+    let release_sh = include_str!("../../../scripts/release.sh");
+    assert!(
+        !release_sh.contains("git add -A"),
+        "release.sh must not stage untracked files with git add -A"
+    );
+    assert!(
+        release_sh.contains("git status --porcelain"),
+        "release.sh must check untracked files via git status --porcelain"
+    );
+    // Verify release.sh actually exits non-zero when an untracked file exists.
+    let tmp = tempfile::tempdir().unwrap();
+    let scripts_dir = tmp.path().join("scripts");
+    std::fs::create_dir(&scripts_dir).unwrap();
+    std::fs::write(scripts_dir.join("release.sh"), release_sh).unwrap();
+    std::fs::write(tmp.path().join("VERSION"), "0.1.0\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "VERSION", "scripts/release.sh"],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(
+            Command::new("git")
+                .current_dir(tmp.path())
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(tmp.path().join("untracked-secret.key"), "secret").unwrap();
+    let output = Command::new("bash")
+        .current_dir(tmp.path())
+        .args(["scripts/release.sh", "patch"])
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "release.sh must refuse to run with untracked files present"
+    );
+
+    let local_env = include_str!("../../../scripts/local_env.sh");
+    for cidr in [
+        "168.63.129.16/32",
+        "192.31.196.0/24",
+        "192.52.193.0/24",
+        "192.175.48.0/24",
+    ] {
+        assert!(local_env.contains(cidr), "local_env.sh missing {cidr}");
+    }
+    let build_demos = include_str!("../../../scripts/build_demos.sh");
+    assert!(build_demos.contains("fenders-demo-build:rust-1.97.0"));
+    assert!(!build_demos.contains("rust-1.90.0"));
 }
 
 /// The version and source of `name` in the workspace lockfile.
