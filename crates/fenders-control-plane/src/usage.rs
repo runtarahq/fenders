@@ -17,8 +17,8 @@ impl Store {
         if let Some(project) = project {
             Self::project(&mut tx, p, tenant, project, false).await?;
         }
-        let allowance = one(&mut tx, "SELECT id,name,cpu_percent,memory_mib,instances,storage_bytes,transfer_bytes FROM tenants WHERE id=$1", args![tenant]).await?;
-        let http_limits = one(&mut tx, "SELECT http_concurrent_requests AS concurrent_requests,http_requests_per_minute AS requests_per_minute FROM tenants WHERE id=$1", args![tenant]).await?;
+        let allowance = one(&mut tx, "SELECT id,name,cpu_percent,memory_mib,instances,storage_bytes,transfer_bytes FROM tenants WHERE id=$1 AND deleted_at IS NULL", args![tenant]).await?;
+        let http_limits = one(&mut tx, "SELECT http_concurrent_requests AS concurrent_requests,http_requests_per_minute AS requests_per_minute FROM tenants WHERE id=$1 AND deleted_at IS NULL", args![tenant]).await?;
         let clock = one(&mut tx, "SELECT now() as_of,date_trunc('month',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' period_start,(date_trunc('month',now() AT TIME ZONE 'UTC')+interval '1 month') AT TIME ZONE 'UTC' period_end", args![]).await?;
         let projects = rows(&mut tx, include_str!("usage.sql"), args![tenant, project]).await?;
         let totals = aggregate(&projects)?;
@@ -170,7 +170,12 @@ impl Store {
         if let Some(project) = project {
             Self::project(&mut tx, p, tenant, project, false).await?;
         }
-        one(&mut tx, "SELECT id FROM tenants WHERE id=$1", args![tenant]).await?;
+        one(
+            &mut tx,
+            "SELECT id FROM tenants WHERE id=$1 AND deleted_at IS NULL",
+            args![tenant],
+        )
+        .await?;
         let clock = one(&mut tx, "SELECT now() as_of", args![]).await?;
         let mut items = rows(
             &mut tx,

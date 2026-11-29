@@ -400,6 +400,15 @@ impl Store {
         let (before, limit) = page.bounds(1000)?;
         let mut tx = self.transaction(false, false).await?;
         Self::live_principal(&mut tx, p).await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND deleted_at IS NULL)",
+        )
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(Error::missing());
+        }
         let rows: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',r.name,'project_id',r.project_id,'permissions',r.api_permissions,'label',r.label,'prefix',r.prefix,'created_by',r.created_by,'expires',r.expires,'revoked',r.revoked,'created',r.created,'last_used',r.last_used) FROM credentials r WHERE r.tenant_id=$1 AND r.api_permissions IS NOT NULL AND ($2::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM credentials c WHERE c.id=$2 AND c.tenant_id=$1 AND c.api_permissions IS NOT NULL)) ORDER BY r.created DESC,r.id DESC LIMIT $3")
             .bind(tenant).bind(before).bind(limit + 1).fetch_all(&mut *tx).await?;
         Ok(crate::store::ListPage::page(rows, limit))
@@ -434,6 +443,15 @@ impl Store {
         }
         let mut tx = self.transaction(true, false).await?;
         Self::live_principal(&mut tx, p).await?;
+        let active_workspace: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM tenants WHERE id=$1 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active_workspace.is_none() {
+            return Err(Error::missing());
+        }
         if let Some(project) = &value.project_id {
             Self::project(&mut tx, p, tenant, project, false).await?;
         }

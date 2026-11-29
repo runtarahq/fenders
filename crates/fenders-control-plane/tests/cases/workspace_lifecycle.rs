@@ -428,3 +428,148 @@ async fn a_suspension_takes_its_key_from_the_header_as_every_change_does() {
     assert_eq!(receipts, 2);
     l.finish().await;
 }
+
+#[tokio::test]
+async fn deleted_workspace_rejects_resume_keys_mutations_usage_and_audit() {
+    let l = Lab::new().await;
+    let allowance = serde_json::from_value::<Allowance>(json!({
+        "cpu_percent": 100,
+        "memory_mib": 512,
+        "storage_bytes": 1048576,
+        "instances": 1,
+        "transfer_bytes": 1048576
+    }))
+    .unwrap();
+    let created = l
+        .store
+        .create_tenant(
+            &l.operator,
+            CreateTenant {
+                name: "doomed".into(),
+                allowance: allowance.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let ws = s(&created["id"]).to_owned();
+    let suspended = l
+        .store
+        .workspace_lifecycle(
+            &l.operator,
+            &ws,
+            json!({"action":"suspend","reason":"retire","expected_revision":1}),
+            "suspend-doomed",
+        )
+        .await
+        .unwrap();
+    assert_eq!(suspended["status"], "suspended");
+    let rev = n(&suspended["revision"]);
+    l.store
+        .delete_workspace(&l.operator, &ws, "delete-doomed")
+        .await
+        .unwrap();
+
+    // Resume must fail with NOT_FOUND, even if given the old or bumped revision.
+    for expected_revision in [rev, rev + 1] {
+        let err = l
+            .store
+            .workspace_lifecycle(
+                &l.operator,
+                &ws,
+                json!({"action":"resume","reason":"oops","expected_revision":expected_revision}),
+                &format!("resume-doomed-{expected_revision}"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    // Minting an API key, listing keys, updating allowance / HTTP limits,
+    // creating a project, reading usage / history / audit must all 404.
+    let err = l
+        .store
+        .create_api_key(
+            &l.operator,
+            &ws,
+            serde_json::from_value(
+                json!({"name":"late-key","permissions":["read"],"ttl_seconds":300}),
+            )
+            .unwrap(),
+            "late-key",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        l.store.api_keys(&l.operator, &ws).await.unwrap_err().status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .update_allowance(
+                &l.operator,
+                &ws,
+                UpdateAllowance {
+                    allowance: Some(allowance),
+                    default_app_size: None,
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .update_http_limits(
+                &l.operator,
+                &ws,
+                json!({"concurrent_requests": 10, "requests_per_minute": 100}),
+            )
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .create_project(
+                &l.operator,
+                &ws,
+                Named {
+                    name: "late".into()
+                }
+            )
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .usage(&l.operator, &ws, None)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .usage_history(&l.operator, &ws, None, Default::default())
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .audit_trail(&l.operator, &ws, Default::default())
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    l.finish().await;
+}

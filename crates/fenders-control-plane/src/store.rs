@@ -822,7 +822,7 @@ impl Store {
             Self::require_workspace_active(tx, tenant).await?;
         }
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM projects WHERE tenant_id=$1 AND id=$2 AND NOT deleted)",
+            "SELECT EXISTS (SELECT 1 FROM projects p JOIN tenants t ON t.id=p.tenant_id WHERE p.tenant_id=$1 AND p.id=$2 AND NOT p.deleted AND t.deleted_at IS NULL)",
         )
         .bind(tenant)
         .bind(project)
@@ -992,11 +992,12 @@ impl Store {
             return Ok(row);
         }
         if let Some(expected) = value.expected_revision {
-            let current: Option<i64> =
-                sqlx::query_scalar("SELECT allowance_revision FROM tenants WHERE id=$1 FOR UPDATE")
-                    .bind(tenant)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let current: Option<i64> = sqlx::query_scalar(
+                "SELECT allowance_revision FROM tenants WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
+            )
+            .bind(tenant)
+            .fetch_optional(&mut *tx)
+            .await?;
             if current.ok_or_else(Error::missing)? != expected {
                 return Err(Error::new(
                     StatusCode::CONFLICT,
@@ -1006,11 +1007,13 @@ impl Store {
             }
         }
         if let Some(size) = &value.default_app_size {
-            let changed = sqlx::query("UPDATE tenants SET default_app_size=$2 WHERE id=$1")
-                .bind(tenant)
-                .bind(size)
-                .execute(&mut *tx)
-                .await?;
+            let changed = sqlx::query(
+                "UPDATE tenants SET default_app_size=$2 WHERE id=$1 AND deleted_at IS NULL",
+            )
+            .bind(tenant)
+            .bind(size)
+            .execute(&mut *tx)
+            .await?;
             if changed.rows_affected() == 0 {
                 return Err(Error::missing());
             }
@@ -1087,14 +1090,13 @@ impl Store {
                 Self::audit(tx, p, "tenant.allowance", tenant, tenant, json!(allowance)).await?;
                 row
             }
-            None => {
-                sqlx::query_scalar::<_, Value>(&format!(
-                    "SELECT {WORKSPACE} FROM tenants t WHERE id=$1"
-                ))
-                .bind(tenant)
-                .fetch_one(&mut **tx)
-                .await?
-            }
+            None => sqlx::query_scalar::<_, Value>(&format!(
+                "SELECT {WORKSPACE} FROM tenants t WHERE id=$1 AND deleted_at IS NULL"
+            ))
+            .bind(tenant)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(Error::missing)?,
         };
         Ok(row)
     }
@@ -1109,7 +1111,7 @@ impl Store {
                 "allowance is below current usage or reservations",
             ));
         }
-        let row = sqlx::query_scalar::<_, Value>(&format!("UPDATE tenants AS t SET cpu_percent=$2,memory_mib=$3,storage_bytes=$4,instances=$5,transfer_bytes=$6 WHERE id=$1 RETURNING {WORKSPACE}"))
+        let row = sqlx::query_scalar::<_, Value>(&format!("UPDATE tenants AS t SET cpu_percent=$2,memory_mib=$3,storage_bytes=$4,instances=$5,transfer_bytes=$6 WHERE id=$1 AND deleted_at IS NULL RETURNING {WORKSPACE}"))
             .bind(tenant).bind(a.cpu_percent).bind(a.memory_mib).bind(a.storage_bytes).bind(a.instances).bind(a.transfer_bytes).fetch_optional(&mut **tx).await?.ok_or_else(Error::missing)?;
         Ok(row)
     }
@@ -1122,6 +1124,15 @@ impl Store {
         let (before, limit) = page.bounds(1000)?;
         let mut tx = self.transaction(false, false).await?;
         Self::live_principal(&mut tx, p).await?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND deleted_at IS NULL)",
+        )
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(Error::missing());
+        }
         let rows = sqlx::query_scalar::<_, Value>(&format!("SELECT {PROJECT} FROM projects p WHERE p.tenant_id=$1 AND NOT p.deleted AND ($2::text IS NULL OR p.id=$2) AND ($3::text IS NULL OR (p.created,p.id)<(SELECT c.created,c.id FROM projects c WHERE c.id=$3 AND c.tenant_id=$1 AND NOT c.deleted AND ($2::text IS NULL OR c.id=$2))) ORDER BY p.created DESC,p.id DESC LIMIT $4"))
             .bind(tenant).bind(&p.project_id).bind(before).bind(limit + 1).fetch_all(&mut *tx).await?;
         Ok(ListPage::page(rows, limit))
@@ -1141,6 +1152,7 @@ impl Store {
         let (display_name, slug) = crate::workspaces::project_name(&value.name)?;
         let mut tx = self.transaction(true, false).await?;
         Self::live_principal(&mut tx, p).await?;
+        Self::require_workspace_active(&mut tx, tenant).await?;
         if let Some(key) = key
             && let Some(row) = crate::customer_api::receipt(&mut tx, tenant, key, &request).await?
         {
