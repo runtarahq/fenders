@@ -132,11 +132,26 @@ static long fs_syscall(uint64_t n,uint64_t a,uint64_t b,uint64_t c,uint64_t d,ui
     if(n==262 || n==332) {
         unsigned flags=n==262?d:c;
         if(flags&~(AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH|AT_NO_AUTOMOUNT|AT_STATX_SYNC_TYPE))return -EINVAL;
-        int target;
-        if(!*path && (flags&AT_EMPTY_PATH))target=host_fd(a);
+        int target,scrub=0;
+        if(!*path && (flags&AT_EMPTY_PATH)) {
+            struct descriptor *desc=lease_descriptor(a);if(!desc)return -EBADF;
+            pthread_mutex_lock(&fd_lock);int revoked=desc->network && desc->network->revoked;pthread_mutex_unlock(&fd_lock);
+            if(revoked)return -EBADF;
+            target=desc->fd;scrub=desc->mount<0;
+        }
         else {fd=fs_open_raw(a,path,O_PATH|((flags&AT_SYMLINK_NOFOLLOW)?O_NOFOLLOW:0),0,0,&mount);if(fd<0)return fd;target=fd;}
-        if(n==262){struct stat st;int rc=fstat(target,&st);if(rc<0)return -errno;memcpy(ptr(c,sizeof(st)),&st,sizeof(st));return 0;}
-        struct statx st;int rc=statx(target,"",AT_EMPTY_PATH,d,&st);if(rc<0)return -errno;memcpy(ptr(e,sizeof(st)),&st,sizeof(st));return 0;
+        if(n==262){
+            struct stat st;int rc=fstat(target,&st);if(rc<0)return -errno;
+            if(scrub){struct stat plain={.st_mode=st.st_mode,.st_nlink=1,.st_size=st.st_size,.st_blksize=st.st_blksize,.st_blocks=st.st_blocks};st=plain;}
+            memcpy(ptr(c,sizeof(st)),&st,sizeof(st));return 0;
+        }
+        struct statx st;int rc=statx(target,"",AT_EMPTY_PATH,d,&st);if(rc<0)return -errno;
+        if(scrub){
+            struct statx plain={.stx_mask=st.stx_mask&(STATX_TYPE|STATX_MODE|STATX_NLINK|STATX_SIZE|STATX_BLOCKS),
+                .stx_blksize=st.stx_blksize,.stx_nlink=1,.stx_mode=st.stx_mode,.stx_size=st.stx_size,.stx_blocks=st.stx_blocks};
+            st=plain;
+        }
+        memcpy(ptr(e,sizeof(st)),&st,sizeof(st));return 0;
     }
     if(n==267) {
         parent=fs_parent(a,path,&mount,&leaf,0);if(parent<0)return parent;
