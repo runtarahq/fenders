@@ -180,7 +180,8 @@ where
                 if asked > 0 {
                     spent = false;
                 }
-                match apply(granted, asked_at + ttl_ms * 1_000_000, now).await {
+                let deadline = deadline_ns(asked_at, ttl_ms);
+                match apply(granted, deadline, now).await {
                     Ok(()) => {
                         if let Some(release) = release.take() {
                             release();
@@ -252,6 +253,12 @@ where
             }
         }
     }
+}
+
+/// Computes a monotonic nanosecond deadline from a grant timestamp and TTL in
+/// milliseconds without overflowing `u64`.
+fn deadline_ns(asked_at: u64, ttl_ms: u64) -> u64 {
+    asked_at.saturating_add(ttl_ms.saturating_mul(1_000_000))
 }
 
 /// Reads the endpoint's answer to an ask.
@@ -649,5 +656,8 @@ mod tests {
             "stale-egress-budget"
         );
         assert!(applied(b"{}").is_err());
+        assert_eq!(deadline_ns(100, 5), 5_000_100);
+        assert_eq!(deadline_ns(100, u64::MAX), u64::MAX);
+        assert_eq!(deadline_ns(u64::MAX - 10, 1), u64::MAX);
     }
 }

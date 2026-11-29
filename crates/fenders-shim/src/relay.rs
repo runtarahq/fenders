@@ -228,6 +228,7 @@ pub async fn serve(stream: tokio::net::UnixStream, relay: Arc<Relay>, concurrenc
     });
     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .max_concurrent_streams(concurrency as u32)
+        .max_header_list_size(64 * 1024)
         .serve_connection(TokioIo::new(stream), service)
         .await;
 }
