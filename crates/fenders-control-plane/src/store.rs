@@ -543,13 +543,30 @@ impl Store {
             return Ok(None);
         }
         let epoch = self.gateway.gates.epoch();
-        let owner = match self.gateway.gates.look(hostname) {
-            crate::gate::Look::Warm(gate) => gate.owner,
-            _ if self.gateway.outage.serving_stale() => self
-                .gateway
+        let stale_owner = || {
+            self.gateway
                 .gates
                 .stale(hostname)
-                .and_then(|gate| gate.owner),
+                .and_then(|gate| gate.owner)
+                .or_else(|| {
+                    self.gateway
+                        .owners
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(hostname)
+                        .and_then(|(owner, _, _)| owner.clone())
+                })
+        };
+        let outage = &self.gateway.outage;
+        let owner = match self.gateway.gates.look(hostname) {
+            crate::gate::Look::Warm(gate) => gate.owner,
+            _ if outage.down_for().is_some() => {
+                if outage.serving_stale() {
+                    stale_owner()
+                } else {
+                    return Err(Error::database_unavailable());
+                }
+            }
             _ => {
                 // What was read is believed as a gate is: for as long as it
                 // is fresh, and the gates' epoch has not moved, as a change
@@ -565,23 +582,44 @@ impl Store {
                 match known {
                     Some(owner) => owner,
                     None => {
-                        let mut tx = self.transaction(false, false).await?;
-                        let owner = crate::db::optional(&mut tx,"SELECT x.edge_id FROM app_http h JOIN app_edges x ON x.app_id=h.app_id WHERE h.hostname=$1",crate::args![hostname]).await?
+                        let fetched = crate::outage::within(crate::outage::READ_WITHIN, async {
+                            let mut tx = self.transaction(false, false).await?;
+                            let owner = crate::db::optional(
+                                &mut tx,
+                                "SELECT x.edge_id FROM app_http h JOIN app_edges x ON x.app_id=h.app_id WHERE h.hostname=$1",
+                                crate::args![hostname],
+                            )
+                            .await?
                             .and_then(|row| row["edge_id"].as_str().map(str::to_owned));
-                        let mut owners = self
-                            .gateway
-                            .owners
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        // Bounded: a flood of made-up names forgets the rest.
-                        if owners.len() >= 65536 {
-                            owners.clear();
+                            Ok(owner)
+                        })
+                        .await;
+                        match fetched {
+                            Ok(owner) => {
+                                let mut owners = self
+                                    .gateway
+                                    .owners
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                // Bounded: a flood of made-up names forgets the rest.
+                                if owners.len() >= 65536 {
+                                    owners.clear();
+                                }
+                                owners.insert(
+                                    hostname.to_owned(),
+                                    (owner.clone(), std::time::Instant::now(), epoch),
+                                );
+                                owner
+                            }
+                            Err(error) => {
+                                self.confirm_outage(&error).await;
+                                if outage.serving_stale() {
+                                    stale_owner()
+                                } else {
+                                    return Err(error);
+                                }
+                            }
                         }
-                        owners.insert(
-                            hostname.to_owned(),
-                            (owner.clone(), std::time::Instant::now(), epoch),
-                        );
-                        owner
                     }
                 }
             }

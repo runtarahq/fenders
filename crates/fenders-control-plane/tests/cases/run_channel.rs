@@ -385,11 +385,12 @@ async fn a_launch_under_the_outbound_byte_limit_is_granted_bytes_over_its_run_ch
     let path = format!("/run/{id}/{generation}/v1/run/egress");
     let bearer = credential(&e).await;
     let grant = |revision: i64, request: &str, bytes: i64| {
-        ask(
-            path.clone(),
-            bearer.clone(),
-            json!({"expected_revision":revision,"request_id":request,"bytes":bytes}),
-        )
+        let body = if bytes > 0 {
+            json!({"expected_revision":revision,"request_id":request,"bytes":bytes,"sent":0})
+        } else {
+            json!({"expected_revision":revision,"request_id":request,"bytes":bytes})
+        };
+        ask(path.clone(), bearer.clone(), body)
     };
 
     // Bytes are granted and held; the same ask again changes nothing.
@@ -431,6 +432,10 @@ async fn a_launch_under_the_outbound_byte_limit_is_granted_bytes_over_its_run_ch
         json!({"expected_revision":3,"request_id":"x","bytes":0,"boot_id":"test-boot"}),
         json!({"expected_revision":3,"request_id":"x"}),
         json!({"expected_revision":3,"request_id":"x","bytes":-1}),
+        // Requesting additional bytes without `sent` must be refused so the
+        // unsent-bytes cap cannot be bypassed.
+        json!({"expected_revision":3,"request_id":"x","bytes":1}),
+        json!({"expected_revision":3,"request_id":"x","bytes":1,"sent":null}),
     ] {
         assert_eq!(
             ask(path.clone(), bearer.clone(), body.clone()).await.0,
@@ -446,7 +451,7 @@ async fn a_launch_under_the_outbound_byte_limit_is_granted_bytes_over_its_run_ch
             n(&other["generation"])
         ),
         credential(&other).await,
-        json!({"expected_revision":0,"request_id":"other-1","bytes":1}),
+        json!({"expected_revision":0,"request_id":"other-1","bytes":1,"sent":0}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);

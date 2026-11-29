@@ -272,7 +272,7 @@ impl Store {
             Some(binding) => {
                 // Its gate closes, so that a request that comes now waits
                 // for it to wake, as one to an app stopped as idle does.
-                if !self.gateway.gates.close_if_idle(&idle.app) {
+                if !self.close_app_gate_if_idle(tx, &idle.app).await? {
                     return Ok(false);
                 }
                 exec(tx,"UPDATE app_http SET state='stopping',reason='evicted',idle_draining=true,drain_until=NULL,updated=now() WHERE app_id=$1",args![idle.app]).await?;

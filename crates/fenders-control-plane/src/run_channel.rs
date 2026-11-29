@@ -150,13 +150,19 @@ impl Store {
         launch: &crate::launch::Launch,
         ask: Value,
     ) -> Result<Value> {
-        // `sent`, which a shim may give, is what the launcher's meter says
-        // the run has sent: a grant is then held to what is yet to be sent.
+        // `sent` is what the launcher's meter says the run has sent: a grant
+        // requesting additional bytes (`bytes > 0`) must include `sent` so the
+        // unsent-bytes cap cannot be bypassed by omitting it.
         crate::db::fields(
             &ask,
             &["expected_revision", "request_id", "bytes", "sent"],
             &["expected_revision", "request_id", "bytes"],
         )?;
+        if ask["bytes"].as_i64().is_some_and(|b| b > 0)
+            && ask.get("sent").is_none_or(Value::is_null)
+        {
+            return Err(Error::invalid("sent is required when requesting bytes"));
+        }
         let (true, Some(node), Some(boot)) = (launch.egress, &launch.node, &launch.boot) else {
             return Err(Error::new(
                 StatusCode::CONFLICT,

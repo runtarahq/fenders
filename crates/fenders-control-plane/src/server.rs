@@ -181,6 +181,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .or_else(|| tls.as_ref().map(|tls| tls.ca.clone()))
             .ok_or("--gateway-ca or --ca is required")?;
         store = store.with_edge_gateway(endpoint, &std::fs::read(ca)?)?;
+        if let Some(tls) = &tls {
+            store = store.with_forwarder(crate::forward::Forwarder::new(
+                &tls.ca, &tls.cert, &tls.key,
+            )?);
+        }
     }
     if let Some(path) = args.external_network {
         store = store.with_external_network(

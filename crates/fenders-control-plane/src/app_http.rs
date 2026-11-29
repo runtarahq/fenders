@@ -387,7 +387,7 @@ impl Store {
                         && one(tx,"SELECT $1::timestamptz<now()-interval '60 seconds' AND NOT EXISTS(SELECT 1 FROM ingress_reservations WHERE execution_id=$2 OR app_id=$3) AS idle",args![binding["last_activity"],e["id"],app_id]).await?["idle"]==true
                         // And nothing of it in the gateway's memory that a
                         // flush has yet to write: its gate closes with that.
-                        && self.gateway.gates.close_if_idle(app_id) {
+                        && self.close_app_gate_if_idle(tx, app_id).await? {
                         // Idle teardown has no forced deadline: the execution is
                         // stopped once it holds no request.
                         exec(tx,"UPDATE app_http SET state='stopping',reason='idle-drain',idle_draining=true,drain_until=NULL,updated=now() WHERE app_id=$1",args![app_id]).await?;

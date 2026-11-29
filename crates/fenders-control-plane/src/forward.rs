@@ -33,6 +33,11 @@ use std::{
 /// The header that says a request was passed on, and from which listener:
 /// `gateway` or `run-channel`. Only the internal port reads it.
 pub const FORWARDED: &str = "fenders-forwarded";
+/// Internal path prefix for control-plane gate-close RPCs on an edge's mTLS port.
+pub const CLOSE_GATE_PREFIX: &str = "/_internal/close-gate/";
+/// Header carrying a short-lived Fernet token proving possession of the shared
+/// run-channel key (`channel_cipher`) for internal control-to-edge RPCs.
+pub const GATE_TOKEN: &str = "fenders-gate-token";
 /// How long where an edge is, and its pin, are believed.
 const PEER_FRESH: Duration = Duration::from_secs(10);
 
@@ -46,6 +51,7 @@ pub struct Forwarded;
 pub enum Listener {
     Gateway,
     RunChannel,
+    Control,
 }
 
 impl Listener {
@@ -53,6 +59,7 @@ impl Listener {
         match self {
             Self::Gateway => "gateway",
             Self::RunChannel => "run-channel",
+            Self::Control => "control",
         }
     }
     pub fn of(value: &str) -> Option<Self> {
@@ -313,7 +320,7 @@ impl crate::store::Store {
         // The validated app hostname goes as the authority: HTTP/2 has no Host.
         let authority = match listener {
             Listener::Gateway => authority.map(str::to_owned),
-            Listener::RunChannel => None,
+            Listener::RunChannel | Listener::Control => None,
         }
         .unwrap_or_else(|| peer.endpoint.host_str().unwrap_or("edge").to_owned());
         let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
@@ -477,6 +484,126 @@ impl crate::store::Store {
         };
         registered.then_some(()).ok_or_else(Error::unauthorized)
     }
+
+    /// Issues a short-lived Fernet token authorizing a control-to-edge gate-close
+    /// RPC for `app_id`.
+    pub(crate) fn issue_close_gate_token(&self, app_id: &str) -> String {
+        self.channel_cipher.encrypt(
+            serde_json::json!({"kind": "close-gate", "app_id": app_id})
+                .to_string()
+                .as_bytes(),
+        )
+    }
+
+    /// Verifies a control-to-edge gate-close token for `app_id` (60s TTL).
+    pub(crate) fn verify_close_gate_token(&self, app_id: &str, token: &str) -> bool {
+        let Ok(plain) = self.channel_cipher.decrypt_with_ttl(token, 60) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&plain) else {
+            return false;
+        };
+        val["kind"] == "close-gate" && val["app_id"] == app_id
+    }
+
+    /// Closes `app_id`'s gate if idle: locally on single-process (`Serves::All`),
+    /// or over the owning live edge's mTLS internal RPC in split mode
+    /// (`Serves::Control`). Returns `Ok(false)` if a request is in flight/unflushed
+    /// or if a live owning edge cannot be reached.
+    pub(crate) async fn close_app_gate_if_idle(
+        &self,
+        tx: &mut crate::store::Tx,
+        app_id: &str,
+    ) -> Result<bool> {
+        if self.serves != crate::store::Serves::Control {
+            return Ok(self.gateway.gates.close_if_idle(app_id));
+        }
+        let row = crate::db::optional(
+            tx,
+            &format!(
+                "SELECT e.id, e.endpoint, e.cert_sha256,
+                    (COALESCE(e.seen > clock_timestamp() - interval '{0}', false)
+                     OR EXISTS(SELECT 1 FROM gateway_sessions g WHERE g.edge_id = e.id AND g.seen > clock_timestamp() - interval '{0}')) AS live
+                 FROM app_edges x JOIN edges e ON e.id = x.edge_id
+                 WHERE x.app_id = $1 AND NOT e.deleted",
+                crate::gateway::SESSION_DEAD
+            ),
+            crate::args![app_id],
+        )
+        .await?;
+        let Some(edge) = row else {
+            return Ok(true);
+        };
+        if edge["live"] != true {
+            return Ok(true);
+        }
+        let Some(forwarder) = &self.forwarder else {
+            return Ok(false);
+        };
+        let edge_id = crate::db::s(&edge["id"]);
+        let endpoint = crate::db::s(&edge["endpoint"]);
+        let pin = crate::db::s(&edge["cert_sha256"]);
+        let peer = forwarder.learn(edge_id, endpoint, pin)?;
+        let token = self.issue_close_gate_token(app_id);
+        let authority = peer.endpoint.host_str().unwrap_or("edge");
+        let uri: axum::http::Uri = format!("https://{authority}{CLOSE_GATE_PREFIX}{app_id}")
+            .parse()
+            .map_err(|_| Error::invalid("invalid app id"))?;
+        let build_req = || -> Result<Request<Body>> {
+            let mut req = Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(uri.clone())
+                .version(axum::http::Version::HTTP_2)
+                .body(Body::empty())
+                .map_err(|_| Error::internal())?;
+            req.headers_mut().insert(
+                axum::http::HeaderName::from_static(GATE_TOKEN),
+                HeaderValue::from_str(&token).map_err(|_| Error::internal())?,
+            );
+            Ok(req)
+        };
+        let call = async {
+            let mut request = build_req()?;
+            let mut tries = 0;
+            let response = loop {
+                tries += 1;
+                let mut sender = forwarder.sender(edge_id, Listener::Control, &peer).await?;
+                match sender.try_send_request(request).await {
+                    Ok(answer) => break answer,
+                    Err(mut failed) => {
+                        forwarder
+                            .connections
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&format!("{edge_id}/{}", Listener::Control.name()));
+                        match failed.take_message() {
+                            Some(unsent) if tries < 2 => request = unsent,
+                            _ => {
+                                return Err(Error::new(
+                                    StatusCode::BAD_GATEWAY,
+                                    "edge gate close failed",
+                                ));
+                            }
+                        }
+                    }
+                }
+            };
+            if response.status() != StatusCode::OK {
+                return Ok::<_, Error>(false);
+            }
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .map_err(|_| Error::new(StatusCode::BAD_GATEWAY, "edge gate close read failed"))?
+                .to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Error::new(StatusCode::BAD_GATEWAY, "invalid edge gate response"))?;
+            Ok(body["closed"] == true)
+        };
+        match tokio::time::timeout(Duration::from_secs(2), call).await {
+            Ok(Ok(closed)) => Ok(closed),
+            _ => Ok(false),
+        }
+    }
 }
 
 /// How long what was read of an edge's certificate is believed, as the
@@ -498,6 +625,25 @@ pub fn router(state: crate::api::ApiState) -> axum::Router {
             let Some(pin) = pin else {
                 return Error::unauthorized().into_response();
             };
+            // Authenticated control-to-edge gate-close RPC: requires both a
+            // valid mTLS client cert (checked above) and a short-lived Fernet
+            // token encrypted under the shared run-channel key (`channel_cipher`).
+            if request.method() == axum::http::Method::POST
+                && let Some(app_id) = request.uri().path().strip_prefix(CLOSE_GATE_PREFIX)
+            {
+                let Some(token) = request
+                    .headers()
+                    .get(GATE_TOKEN)
+                    .and_then(|value| value.to_str().ok())
+                else {
+                    return Error::unauthorized().into_response();
+                };
+                if !store.verify_close_gate_token(app_id, token) {
+                    return Error::unauthorized().into_response();
+                }
+                let closed = store.gateway.gates.close_if_idle(app_id);
+                return axum::Json(serde_json::json!({"closed": closed})).into_response();
+            }
             if let Err(error) = store.edge_peer(&pin).await {
                 return error.into_response();
             }
@@ -520,7 +666,7 @@ pub fn router(state: crate::api::ApiState) -> axum::Router {
                 Some(Listener::RunChannel) => crate::run_channel::dispatch(State(store), request)
                     .await
                     .into_response(),
-                None => Error::missing().into_response(),
+                Some(Listener::Control) | None => Error::missing().into_response(),
             })
         }
     })
