@@ -400,7 +400,7 @@ impl Store {
         let (before, limit) = page.bounds(1000)?;
         let mut tx = self.transaction(false, false).await?;
         Self::live_principal(&mut tx, p).await?;
-        let rows: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',r.name,'project_id',r.project_id,'permissions',r.api_permissions,'label',r.label,'prefix',r.prefix,'created_by',r.created_by,'expires',r.expires,'revoked',r.revoked,'created',r.created,'last_used',r.last_used) FROM credentials r WHERE r.tenant_id=$1 AND r.api_permissions IS NOT NULL AND ($2::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM credentials c WHERE c.id=$2)) ORDER BY r.created DESC,r.id DESC LIMIT $3")
+        let rows: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',r.name,'project_id',r.project_id,'permissions',r.api_permissions,'label',r.label,'prefix',r.prefix,'created_by',r.created_by,'expires',r.expires,'revoked',r.revoked,'created',r.created,'last_used',r.last_used) FROM credentials r WHERE r.tenant_id=$1 AND r.api_permissions IS NOT NULL AND ($2::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM credentials c WHERE c.id=$2 AND c.tenant_id=$1 AND c.api_permissions IS NOT NULL)) ORDER BY r.created DESC,r.id DESC LIMIT $3")
             .bind(tenant).bind(before).bind(limit + 1).fetch_all(&mut *tx).await?;
         Ok(crate::store::ListPage::page(rows, limit))
     }

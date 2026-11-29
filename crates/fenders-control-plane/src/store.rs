@@ -206,10 +206,11 @@ impl ListPage {
     }
 }
 /// Newest first, and after a cursor: for a list of rows `r` of `table`.
-/// `$b` is the cursor's parameter.
-fn after_cursor(table: &str, b: usize) -> String {
+/// `$b` is the cursor's parameter, scoped by `scope` (referencing alias `c`)
+/// so foreign or deleted rows cannot act as existence/timestamp oracles.
+fn after_cursor(table: &str, b: usize, scope: &str) -> String {
     format!(
-        "(${b}::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM {table} c WHERE c.id=${b}))"
+        "(${b}::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM {table} c WHERE c.id=${b} AND {scope}))"
     )
 }
 
@@ -864,7 +865,7 @@ impl Store {
             // A workspace's own credentials see its plan and its state, not
             // what the operator wrote of it for itself: the reason it gave
             // for a suspension, and the revisions of its own edits.
-            &format!("SELECT CASE WHEN $1 THEN {WORKSPACE} ELSE {WORKSPACE}-ARRAY['lifecycle_reason','lifecycle_revision','allowance_revision'] END FROM tenants t WHERE ($1 OR t.id=$2) AND t.deleted_at IS NULL AND ($3::text IS NULL OR (t.created,t.id)<(SELECT c.created,c.id FROM tenants c WHERE c.id=$3)) ORDER BY t.created DESC,t.id DESC LIMIT $4"),
+            &format!("SELECT CASE WHEN $1 THEN {WORKSPACE} ELSE {WORKSPACE}-ARRAY['lifecycle_reason','lifecycle_revision','allowance_revision'] END FROM tenants t WHERE ($1 OR t.id=$2) AND t.deleted_at IS NULL AND ($3::text IS NULL OR (t.created,t.id)<(SELECT c.created,c.id FROM tenants c WHERE c.id=$3 AND ($1 OR c.id=$2) AND c.deleted_at IS NULL)) ORDER BY t.created DESC,t.id DESC LIMIT $4"),
         )
         .bind(p.role == Role::Operator)
         .bind(&p.tenant_id)
@@ -1121,7 +1122,7 @@ impl Store {
         let (before, limit) = page.bounds(1000)?;
         let mut tx = self.transaction(false, false).await?;
         Self::live_principal(&mut tx, p).await?;
-        let rows = sqlx::query_scalar::<_, Value>(&format!("SELECT {PROJECT} FROM projects p WHERE p.tenant_id=$1 AND NOT p.deleted AND ($2::text IS NULL OR p.id=$2) AND ($3::text IS NULL OR (p.created,p.id)<(SELECT c.created,c.id FROM projects c WHERE c.id=$3)) ORDER BY p.created DESC,p.id DESC LIMIT $4"))
+        let rows = sqlx::query_scalar::<_, Value>(&format!("SELECT {PROJECT} FROM projects p WHERE p.tenant_id=$1 AND NOT p.deleted AND ($2::text IS NULL OR p.id=$2) AND ($3::text IS NULL OR (p.created,p.id)<(SELECT c.created,c.id FROM projects c WHERE c.id=$3 AND c.tenant_id=$1 AND NOT c.deleted AND ($2::text IS NULL OR c.id=$2))) ORDER BY p.created DESC,p.id DESC LIMIT $4"))
             .bind(tenant).bind(&p.project_id).bind(before).bind(limit + 1).fetch_all(&mut *tx).await?;
         Ok(ListPage::page(rows, limit))
     }
@@ -1432,7 +1433,7 @@ impl Store {
         let mut tx = self.transaction(false, false).await?;
         Self::project(&mut tx, p, tenant, project, false).await?;
         let mut rows = sqlx::query_scalar::<_, Value>(&format!(
-            "SELECT {OPERATION} FROM operations o {OPERATION_RUN} WHERE o.tenant_id=$1 AND o.project_id=$2 AND ($3::text IS NULL OR o.id=$3) AND ($4::text IS NULL OR (o.created,o.id)<(SELECT c.created,c.id FROM operations c WHERE c.id=$4)) ORDER BY o.created DESC,o.id DESC LIMIT $5"
+            "SELECT {OPERATION} FROM operations o {OPERATION_RUN} WHERE o.tenant_id=$1 AND o.project_id=$2 AND ($3::text IS NULL OR o.id=$3) AND ($4::text IS NULL OR (o.created,o.id)<(SELECT c.created,c.id FROM operations c WHERE c.id=$4 AND c.tenant_id=$1 AND c.project_id=$2)) ORDER BY o.created DESC,o.id DESC LIMIT $5"
         ))
         .bind(tenant)
         .bind(project)
@@ -1508,7 +1509,11 @@ impl Store {
         let (before, limit) = page.bounds(1000)?;
         let query = format!(
             "SELECT {projection} FROM {table} r WHERE r.tenant_id=$1 AND r.project_id=$2 AND ($3::text IS NULL OR r.id=$3) AND ($4<>'artifacts' OR to_jsonb(r)->>'retired_at' IS NULL) AND {} ORDER BY r.created DESC,r.id DESC LIMIT $6",
-            after_cursor(table, 5)
+            after_cursor(
+                table,
+                5,
+                "c.tenant_id=$1 AND c.project_id=$2 AND ($4<>'artifacts' OR to_jsonb(c)->>'retired_at' IS NULL)"
+            )
         );
         let mut rows = sqlx::query_scalar::<_, Value>(&query)
             .bind(tenant)

@@ -118,7 +118,7 @@ impl Store {
         let mut tx = self.transaction(false, false).await?;
         let found: Vec<Value> = rows(
             &mut tx,
-            &format!("SELECT {EDGE} AS edge FROM edges r WHERE NOT r.deleted AND ($1::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM edges c WHERE c.id=$1)) ORDER BY r.created DESC,r.id DESC LIMIT $2"),
+            &format!("SELECT {EDGE} AS edge FROM edges r WHERE NOT r.deleted AND ($1::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM edges c WHERE c.id=$1 AND NOT c.deleted)) ORDER BY r.created DESC,r.id DESC LIMIT $2"),
             args![before, limit + 1],
         )
         .await?

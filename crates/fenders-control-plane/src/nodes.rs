@@ -134,7 +134,7 @@ impl Store {
         let mut tx = self.transaction(false, false).await?;
         let found = rows(
             &mut tx,
-            &format!("SELECT {NODE} FROM nodes r WHERE NOT r.deleted AND ($1::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM nodes c WHERE c.id=$1)) ORDER BY r.created DESC,r.id DESC LIMIT $2"),
+            &format!("SELECT {NODE} FROM nodes r WHERE NOT r.deleted AND ($1::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM nodes c WHERE c.id=$1 AND NOT c.deleted)) ORDER BY r.created DESC,r.id DESC LIMIT $2"),
             args![before, limit + 1],
         )
         .await?;
