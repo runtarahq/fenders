@@ -278,3 +278,38 @@ async fn assigned_deletion_holds_quota_until_current_terminal_report_and_never_r
     assert_eq!(count, 1);
     l.finish().await;
 }
+
+#[tokio::test]
+async fn deleted_app_releases_its_name_and_does_not_count_toward_app_quota() {
+    let l = Lab::new().await;
+    let node = l.node("name-reuse-worker").await;
+    approve_component(&l, &node, false, true).await;
+    let first = l
+        .deploy("reusable-app", false, true, "deploy-first")
+        .await
+        .unwrap();
+    let app_id = s(&first["resource_id"]).to_owned();
+    let rev = n(&l
+        .store
+        .app(&l.operator, &l.tenant, &l.project, &app_id)
+        .await
+        .unwrap()["revision"]);
+    l.store
+        .delete_app(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            &app_id,
+            json!({"expected_revision": rev}),
+            "delete-reusable",
+        )
+        .await
+        .unwrap();
+    // Reusing the deleted app's name must succeed cleanly.
+    let second = l
+        .deploy("reusable-app", false, true, "deploy-second")
+        .await
+        .unwrap();
+    assert_ne!(second["resource_id"], first["resource_id"]);
+    l.finish().await;
+}

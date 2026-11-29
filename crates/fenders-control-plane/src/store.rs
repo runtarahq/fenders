@@ -1330,9 +1330,10 @@ impl Store {
         limit: i64,
     ) -> Result<()> {
         let counted = match table {
-            "secrets" | "apps" => format!("SELECT count(*) FROM {table} WHERE tenant_id=$1"),
-            // A project that was deleted is kept, for what names it; it is
-            // not one of the workspace's projects any more.
+            "secrets" => "SELECT count(*) FROM secrets WHERE tenant_id=$1".to_owned(),
+            // Soft-deleted apps and projects stay as tombstones for history,
+            // not as active workspace objects counting toward the cap.
+            "apps" => "SELECT count(*) FROM apps WHERE tenant_id=$1 AND NOT deleted".to_owned(),
             "projects" => "SELECT count(*) FROM projects WHERE tenant_id=$1 AND NOT deleted".to_owned(),
             // Those that still open anything.
             "credentials" => "SELECT count(*) FROM credentials WHERE tenant_id=$1 AND NOT revoked AND expires>now()".to_owned(),

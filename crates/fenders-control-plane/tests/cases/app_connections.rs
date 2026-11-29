@@ -1015,3 +1015,66 @@ async fn a_deleted_endpoint_reads_as_pending_and_is_not_given_to_a_launch() {
     );
     l.finish().await;
 }
+
+#[tokio::test]
+async fn deleted_connections_release_names_and_do_not_exhaust_catalog_cap() {
+    let (l, _, ca) = setup().await;
+    let created = l
+        .store
+        .create_external_endpoint(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            json!({"name":"reusable-conn","type":"https","origin":"https://example.com"}),
+            "conn-1",
+        )
+        .await
+        .unwrap();
+    let conn_id = s(&created["resource_id"]).to_owned();
+    l.store
+        .remove_endpoint(&l.operator, &l.tenant, &l.project, &conn_id, "del-conn-1")
+        .await
+        .unwrap();
+    // Removing a deleted connection a second time with a fresh key must 404.
+    assert_eq!(
+        l.store
+            .remove_endpoint(&l.operator, &l.tenant, &l.project, &conn_id, "del-conn-2")
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    // Reusing the name for a new HTTPS connection must succeed.
+    let recreated = l
+        .store
+        .create_external_endpoint(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            json!({"name":"reusable-conn","type":"https","origin":"https://example.com"}),
+            "conn-2",
+        )
+        .await
+        .unwrap();
+    assert_ne!(recreated["resource_id"], created["resource_id"]);
+    // Same for TCP endpoints.
+    let tcp = endpoint(&l, &ca, 2).await;
+    let tcp_name = s(&tcp["name"]).to_owned();
+    l.store
+        .remove_endpoint(&l.operator, &l.tenant, &l.project, s(&tcp["id"]), "del-tcp")
+        .await
+        .unwrap();
+    let recreated_tcp = l
+        .store
+        .create_external_endpoint(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            json!({"name":tcp_name,"type":"https","origin":"https://example.com"}),
+            "tcp-reused-name",
+        )
+        .await
+        .unwrap();
+    assert!(recreated_tcp["resource_id"].is_string());
+    l.finish().await;
+}

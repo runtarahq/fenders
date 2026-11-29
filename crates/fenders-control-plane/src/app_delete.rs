@@ -51,7 +51,7 @@ impl Store {
             Self::operation(&mut tx, tenant, project, key, &request, app, "delete-app").await?;
         Self::cancel_schedule_dispatch(&mut tx, app, "app-deleted").await?;
         Self::reset_schedule_clock(&mut tx, app, false).await?;
-        exec(&mut tx,"UPDATE apps SET deleted=true,desired='stopped',revision=revision+1,updated=now() WHERE id=$1",args![app]).await?;
+        exec(&mut tx,"UPDATE apps SET deleted=true,name='deleted-'||id,desired='stopped',revision=revision+1,updated=now() WHERE id=$1",args![app]).await?;
         exec(
             &mut tx,
             "UPDATE app_triggers SET manual=false,http=false,revision=revision+1 WHERE app_id=$1",
