@@ -15,7 +15,43 @@ use std::{
 };
 
 pub const SCHEMA: &str = include_str!("../schema.sql");
-pub type Tx = Transaction<'static, Postgres>;
+
+/// A PostgreSQL transaction managed by [`Store`]. When created for a mutation
+/// that may alter gate or launch state, committing advances the in-memory gate
+/// epoch *after* PostgreSQL commits so concurrent reads of pre-commit state
+/// cannot poison the cache under the post-commit epoch.
+pub struct Tx {
+    inner: Transaction<'static, Postgres>,
+    gates_on_commit: Option<std::sync::Arc<crate::gateway::Gateway>>,
+}
+
+impl std::ops::Deref for Tx {
+    type Target = sqlx::PgConnection;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for Tx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl Tx {
+    pub async fn commit(self) -> std::result::Result<(), sqlx::Error> {
+        let gates = self.gates_on_commit;
+        self.inner.commit().await?;
+        if let Some(gateway) = gates {
+            gateway.gates.changed();
+        }
+        Ok(())
+    }
+
+    pub async fn rollback(self) -> std::result::Result<(), sqlx::Error> {
+        self.inner.rollback().await
+    }
+}
 
 /// The edges' gateway, as a control process reaches it.
 pub struct EdgeGateway {
@@ -662,9 +698,6 @@ impl Store {
                 .await?;
             self.load.locked(asked.elapsed());
             drop(turn);
-            if changes_gates {
-                self.gateway.gates.changed();
-            }
         }
         if !recovery {
             let barrier: Value =
@@ -679,7 +712,10 @@ impl Store {
                 ));
             }
         }
-        Ok(tx)
+        Ok(Tx {
+            inner: tx,
+            gates_on_commit: (mutate && changes_gates).then(|| self.gateway.clone()),
+        })
     }
     pub async fn migrate(&self) -> Result<()> {
         let mut tx = self.transaction(true, true).await?;

@@ -721,3 +721,89 @@ async fn an_outbound_grant_is_renewed_from_memory_and_across_a_restart() {
     assert_eq!(response.status(), StatusCode::CONFLICT);
     l.finish().await;
 }
+
+/// A mutating transaction must advance the gate/launch epoch *after* PostgreSQL
+/// commits (and never on rollback). Otherwise a concurrent read while the
+/// mutation is uncommitted would see pre-commit state and cache it under the
+/// post-mutation epoch, poisoning the cache after commit.
+#[tokio::test]
+async fn gate_epoch_advances_after_commit_preventing_stale_cache_poisoning() {
+    let l = Lab::new().await;
+    let store = l.store.clone().with_run_channel(channel());
+    let node = l.node("epoch-worker").await;
+    let op = l
+        .create("epoch-run", json!({"artifact_id": l.artifact}))
+        .await;
+    store.schedule().await.unwrap();
+    let e = l.run(&op).await;
+    let launch = store
+        .heartbeat(
+            s(&node["id"]),
+            json!({"boot_id":"test-boot","reports":[],"confinement":HOST_CONFINEMENT}),
+        )
+        .await
+        .unwrap();
+    let spec = &launch["commands"][0]["spec"];
+    let bearer = s(&spec["channel"]["credential"]).to_owned();
+    let path = format!("/run/{}/{}/v1/run/output", s(&e["id"]), n(&e["generation"]));
+    let batch = json!({
+        "format_version": 1,
+        "capture_id": uid(),
+        "first_sequence": 1,
+        "last_sequence": 0,
+        "closed": false,
+        "interrupted": false,
+        "redaction": fenders_control_plane::model::LOG_REDACTION,
+        "redacted_env": [],
+        "records": []
+    });
+    let send = |store: Store| {
+        let path = path.clone();
+        let bearer = bearer.clone();
+        let batch = batch.clone();
+        async move {
+            run_channel::router(store)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("Authorization", format!("Bearer {bearer}"))
+                        .body(Body::from(batch.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // Rolled-back mutating transaction does not advance the epoch.
+    let epoch0 = store.gateway.gates.epoch();
+    let tx_rb = store.transaction(true, false).await.unwrap();
+    assert_eq!(store.gateway.gates.epoch(), epoch0);
+    tx_rb.rollback().await.unwrap();
+    assert_eq!(store.gateway.gates.epoch(), epoch0);
+
+    // Open a mutating transaction that disables the node, but do NOT commit yet.
+    let mut tx = store.transaction(true, false).await.unwrap();
+    sqlx::query("UPDATE nodes SET disabled=true WHERE id=$1")
+        .bind(s(&node["id"]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.gateway.gates.epoch(),
+        epoch0,
+        "epoch must not advance before commit"
+    );
+    // A concurrent read while `tx` is uncommitted sees the pre-commit enabled
+    // node and populates the launch cache under `epoch0`.
+    assert_eq!(send(store.clone()).await, StatusCode::OK);
+    // Commit advances the epoch *after* PostgreSQL commits.
+    tx.commit().await.unwrap();
+    assert_eq!(store.gateway.gates.epoch(), epoch0 + 1);
+    // The cached pre-commit launch must be invalidated immediately so the
+    // disabled node is rejected on the very next call.
+    assert_eq!(send(store.clone()).await, StatusCode::CONFLICT);
+    l.finish().await;
+}
