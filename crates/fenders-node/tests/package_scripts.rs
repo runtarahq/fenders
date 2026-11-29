@@ -262,6 +262,7 @@ fn the_lockfile_holds_no_release_with_an_advisory_this_audit_found() {
         ("wasmtime", [50, 0, 1]),
         ("rustls", [0, 23, 46]),
         ("libsqlite3-sys", [0, 39, 0]),
+        ("url", [2, 5, 9]),
     ] {
         let found = locked(name);
         assert!(!found.is_empty(), "{name}");
