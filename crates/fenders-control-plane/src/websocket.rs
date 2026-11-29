@@ -57,6 +57,33 @@ use tokio::sync::mpsc;
 pub const ORIGIN: &str = "http://fenders.internal";
 /// Paths under this are the platform's: events go to them, clients cannot.
 pub const RESERVED: &str = "/_fenders/";
+
+/// Whether `path` targets the platform-reserved `/_fenders` namespace before or
+/// after percent-decoding and dot-segment / duplicate-slash normalization.
+pub fn is_reserved_path(path: &str) -> bool {
+    fn normalized_reserved(raw: &str) -> bool {
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    segments.pop();
+                }
+                other => segments.push(other),
+            }
+        }
+        segments
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case("_fenders"))
+    }
+    if normalized_reserved(path) {
+        return true;
+    }
+    match percent_encoding::percent_decode_str(path).decode_utf8() {
+        Ok(decoded) => normalized_reserved(&decoded),
+        Err(_) => true,
+    }
+}
 /// The largest message, either way.
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 /// Connections one app and one workspace may have open.

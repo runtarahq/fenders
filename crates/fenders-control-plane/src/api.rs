@@ -1607,7 +1607,7 @@ pub(crate) async fn gateway_dispatch(
 ) -> Result<Response> {
     // Paths under `/_fenders/` are the platform's: the gateway asks an app
     // for them itself (a WebSocket's events), a client cannot.
-    if req.uri().path().starts_with(crate::websocket::RESERVED) {
+    if crate::websocket::is_reserved_path(req.uri().path()) {
         return Err(Error::missing());
     }
     // A request's head is given to the app's shim in one bounded frame: a
@@ -1636,7 +1636,12 @@ pub(crate) async fn gateway_dispatch(
         if let Some(owner) = state.store.foreign_owner(&host).await? {
             return state
                 .store
-                .forward(&owner, crate::forward::Listener::Gateway, req)
+                .forward(
+                    &owner,
+                    crate::forward::Listener::Gateway,
+                    Some(host.as_str()),
+                    req,
+                )
                 .await;
         }
         return gateway_dispatch_owned(state, req).await;
@@ -1659,6 +1664,57 @@ pub(crate) async fn gateway_event(state: ApiState, request: Request) -> Result<R
     gateway_dispatch_tracked(State(state), request, &mut false).await
 }
 
+/// Parses and strictly validates an HTTP `Host` / `:authority` value as
+/// `hostname [":" port]`, returning the canonical lowercase hostname without
+/// trailing dot or port. Rejects userinfo (`@`), paths (`/`), queries (`?`),
+/// empty/invalid ports, whitespace, and malformed DNS labels.
+fn parse_gateway_host(raw: &str, domain: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.len() > 260
+        || raw.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b'[' | b']')
+        })
+    {
+        return Err(Error::invalid("invalid Host header"));
+    }
+    let host_part = match raw.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err_and(|_| true)
+                || port.parse::<u16>().ok() == Some(0)
+            {
+                return Err(Error::invalid("invalid Host header"));
+            }
+            h
+        }
+        None => raw,
+    };
+    let lower = host_part.to_ascii_lowercase();
+    let host = lower.strip_suffix('.').unwrap_or(&lower);
+    if host.is_empty()
+        || host.len() > 253
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return Err(Error::invalid("invalid Host header"));
+    }
+    let domain = domain.to_ascii_lowercase();
+    if !host.ends_with(&format!(".{domain}")) {
+        return Err(Error::missing());
+    }
+    Ok(host.to_owned())
+}
+
 /// The app host a request names, when it is under the application domain.
 fn gateway_host(parts: &axum::http::request::Parts, domain: &str) -> Result<String> {
     // HTTP/2 names the host in the request's authority and sends no Host
@@ -1675,19 +1731,7 @@ fn gateway_host(parts: &axum::http::request::Parts, domain: &str) -> Result<Stri
         (0, Some(authority)) if parts.version == axum::http::Version::HTTP_2 => authority.as_str(),
         _ => return Err(Error::invalid("one Host header is required")),
     };
-    let host = host
-        .rsplit('@')
-        .next()
-        .unwrap()
-        .split(':')
-        .next()
-        .unwrap()
-        .to_lowercase();
-    let host = host.trim_end_matches('.');
-    if !host.ends_with(&format!(".{domain}")) {
-        return Err(Error::missing());
-    }
-    Ok(host.to_owned())
+    parse_gateway_host(host, domain)
 }
 
 /// Gateway requests a process has in flight at once; more are refused

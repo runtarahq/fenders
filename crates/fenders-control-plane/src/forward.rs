@@ -77,6 +77,12 @@ pub struct Forwarder {
     connections: Mutex<HashMap<String, hyper::client::conn::http2::SendRequest<Body>>>,
 }
 
+fn peer_host(endpoint: &reqwest::Url) -> Option<String> {
+    endpoint
+        .host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']').to_owned())
+}
+
 impl Forwarder {
     /// Edges are reached with the certificate `cert` and key `key`, and
     /// verified against `ca` and their registered pins.
@@ -142,7 +148,7 @@ impl Forwarder {
     ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
         let unreachable =
             || Error::new(StatusCode::BAD_GATEWAY, "the app's edge cannot be reached");
-        let host = peer.endpoint.host_str().ok_or_else(unreachable)?.to_owned();
+        let host = peer_host(&peer.endpoint).ok_or_else(unreachable)?;
         let port = peer.endpoint.port_or_known_default().unwrap_or(443);
         let mut config = (*self.tls).clone();
         config.alpn_protocols = vec![alpn.to_vec()];
@@ -282,11 +288,13 @@ impl crate::store::Store {
     }
 
     /// Passes `request`, which came to `listener`, to edge `edge`, and
-    /// gives back its answer as it comes.
+    /// gives back its answer as it comes. For `Listener::Gateway`, `authority`
+    /// must be the already-validated application hostname.
     pub(crate) async fn forward(
         &self,
         edge: &str,
         listener: Listener,
+        authority: Option<&str>,
         request: Request<Body>,
     ) -> Result<Response<Body>> {
         let forwarder = self.forwarder.as_ref().ok_or_else(|| {
@@ -302,18 +310,16 @@ impl crate::store::Store {
                 .await;
         }
         let (mut parts, body) = request.into_parts();
-        // The app's host name goes as the authority: HTTP/2 has no Host.
+        // The validated app hostname goes as the authority: HTTP/2 has no Host.
         let authority = match listener {
-            Listener::Gateway => parts
-                .headers
-                .get(header::HOST)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-                .or_else(|| parts.uri.authority().map(|a| a.to_string())),
+            Listener::Gateway => authority.map(str::to_owned),
             Listener::RunChannel => None,
         }
         .unwrap_or_else(|| peer.endpoint.host_str().unwrap_or("edge").to_owned());
         let target = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+        if !target.starts_with('/') {
+            return Err(Error::invalid("invalid request target"));
+        }
         parts.uri = format!("https://{authority}{target}")
             .parse()
             .map_err(|_| Error::invalid("invalid request target"))?;
@@ -505,5 +511,15 @@ mod tests {
             frames.push(frame.unwrap().into_data().unwrap());
         }
         assert_eq!(frames, vec!["a", "bc"]);
+    }
+
+    #[test]
+    fn peer_host_strips_ipv6_brackets_for_tls_and_tcp_connect() {
+        let ipv6 = reqwest::Url::parse("https://[::1]:9092").unwrap();
+        let host = peer_host(&ipv6).unwrap();
+        assert_eq!(host, "::1");
+        assert!(rustls::pki_types::ServerName::try_from(host).is_ok());
+        let dns = reqwest::Url::parse("https://edge-1.internal:9092").unwrap();
+        assert_eq!(peer_host(&dns).as_deref(), Some("edge-1.internal"));
     }
 }

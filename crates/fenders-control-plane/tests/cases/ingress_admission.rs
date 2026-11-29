@@ -288,3 +288,58 @@ async fn only_a_change_to_what_serves_makes_the_gateway_read_again() {
     assert!(epoch() > before);
     l.finish().await;
 }
+
+#[tokio::test]
+async fn gateway_rejects_smuggled_hosts_and_obfuscated_reserved_paths() {
+    let l = Lab::new().await;
+    let gateway = api::gateway(api::ApiState::new(l.store.clone(), "apps.test"));
+
+    for bad_host in [
+        "app.apps.test:/admin?x=",
+        "evil.test/x@app.apps.test",
+        "app.apps.test:",
+        "app.apps.test:0",
+        "app.apps.test:99999",
+        "app.apps.test:80/foo",
+        "app..apps.test",
+    ] {
+        let resp = gateway
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/hello")
+                    .header("host", bad_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "host={bad_host}");
+    }
+
+    for reserved in [
+        "/_fenders",
+        "/_fenders/",
+        "/_fenders/ws/message",
+        "//_fenders/ws/message",
+        "/%5ffenders/ws/message",
+        "/%5Ffenders/ws/message",
+        "/a/../_fenders/ws/message",
+        "/./_fenders/ws/message",
+        "/_FENDERS/ws/message",
+    ] {
+        let resp = gateway
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(reserved)
+                    .header("host", "app.apps.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path={reserved}");
+    }
+    l.finish().await;
+}
