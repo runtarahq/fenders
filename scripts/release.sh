@@ -3,16 +3,22 @@
 # Cargo.lock, commit, tag, and push. The tag push runs the release workflow,
 # which builds the worker bundle and publishes it on the tag's GitHub release.
 #
-# Usage: scripts/release.sh <patch|minor|major>
+# The tag's release is a pre-release until it is published. Runtara Cloud
+# releases fenders with runtara, its console and the compiler, at one version
+# (its scripts/release-upstream.sh, which runs this with the version and --yes).
+#
+# Usage: scripts/release.sh <patch|minor|major|X.Y.Z> [--yes]
 # Example: scripts/release.sh patch   # 0.1.0 -> 0.1.1
+#          scripts/release.sh 14.1.0 --yes
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 cd "$script_dir/.."
 
 bump=${1:-}
-if [[ ! $bump =~ ^(patch|minor|major)$ ]]; then
-    echo "Usage: $0 <patch|minor|major>" >&2
+yes=${2:-}
+if [[ ! $bump =~ ^(patch|minor|major|[0-9]+\.[0-9]+\.[0-9]+)$ ]] || [[ -n $yes && $yes != --yes ]]; then
+    echo "Usage: $0 <patch|minor|major|X.Y.Z> [--yes]" >&2
     echo "Example: $0 patch" >&2
     exit 1
 fi
@@ -47,8 +53,13 @@ case $bump in
     major) major=$((major + 1)); minor=0; patch=0 ;;
     minor) minor=$((minor + 1)); patch=0 ;;
     patch) patch=$((patch + 1)) ;;
+    *) IFS=. read -r major minor patch <<< "$bump" ;;
 esac
 version="$major.$minor.$patch"
+if [[ $version == "$current" || $(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1) != "$version" ]]; then
+    echo "Error: $version is not after $current." >&2
+    exit 1
+fi
 tag="v$version"
 echo "New version:     $version"
 echo "Tag:             $tag"
@@ -93,7 +104,8 @@ git tag "$tag"
 echo
 echo "Created commit and tag $tag."
 echo
-read -rp "Push commit and tag to origin? [y/N] " confirm
+confirm=y
+[[ $yes == --yes ]] || read -rp "Push commit and tag to origin? [y/N] " confirm
 if [[ $confirm =~ ^[Yy]$ ]]; then
     git push origin HEAD "$tag"
     echo "Pushed. The release workflow will publish fenders-worker-$version.tar.gz on $tag."
