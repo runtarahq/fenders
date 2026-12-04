@@ -1149,6 +1149,9 @@
             "$ref": "#/components/parameters/App"
           },
           {
+            "$ref": "#/components/parameters/PageLimit"
+          },
+          {
             "$ref": "#/components/parameters/PageBefore"
           }
         ],
@@ -2003,7 +2006,7 @@
       "get": {
         "operationId": "get__workspaces_workspace_projects_project_apps_app_httpWebSocket",
         "summary": "List an app's open WebSocket connections",
-        "description": "Whether the app accepts WebSocket connections, how many the gateway holds for it now, and each with the path its client asked for and when it opened.",
+        "description": "Whether the app accepts WebSocket connections, how many the gateway holds for it now, and each with the path its client asked for and when it opened. Required permission: read.",
         "parameters": [
           {
             "$ref": "#/components/parameters/Workspace"
@@ -5379,7 +5382,7 @@
           },
           "memory_mib": {
             "type": "integer",
-            "minimum": 88,
+            "minimum": 128,
             "maximum": 100000000
           },
           "storage_bytes": {
@@ -5894,7 +5897,7 @@
           },
           "memory_mib": {
             "type": "integer",
-            "minimum": 88,
+            "minimum": 128,
             "maximum": 100000000
           },
           "instances": {
@@ -5970,7 +5973,7 @@
           },
           "memory_mib": {
             "type": "integer",
-            "minimum": 88,
+            "minimum": 128,
             "maximum": 100000000
           },
           "instances": {
@@ -6135,7 +6138,7 @@
           },
           "memory_mib": {
             "type": "integer",
-            "minimum": 88,
+            "minimum": 128,
             "maximum": 100000000
           },
           "instances": {
@@ -6190,7 +6193,7 @@
           },
           "memory_mib": {
             "type": "integer",
-            "minimum": 88,
+            "minimum": 128,
             "maximum": 100000000
           },
           "instances": {
@@ -9748,6 +9751,10 @@
             "description": "The month, which is also the cursor to it."
           },
           "gateway_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gateway_conservative_bytes": {
             "type": "integer",
             "minimum": 0
           },

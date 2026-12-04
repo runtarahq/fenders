@@ -510,12 +510,12 @@ impl Agent {
                     tx.execute(
                         "UPDATE assignments SET terminal=? WHERE id=?",
                         [
-                            json!({"state":"lost","reason":"run-lost"}).to_string(),
+                            json!({"state":"lost","reason":"worker-lost"}).to_string(),
                             s(&row["id"]).to_owned(),
                         ],
                     )
                     .map_err(sql)?;
-                    Ok(json!({"state":"lost","reason":"run-lost"}))
+                    Ok(json!({"state":"lost","reason":"worker-lost"}))
                 }
                 Ok(status) if terminal(s(&status["state"])) => {
                     // Its end is kept here, in memory: the node forgets a
@@ -823,7 +823,10 @@ impl Agent {
             // extended under one lock, so applies running at once cannot both
             // take the last of the node's capacity. The admission is held
             // until the run is created, and so counted among the live ones.
-            let need = (n(&spec["cpu_percent"]), n(&spec["host_memory_mib"]) + 24);
+            let need = (
+                n(&spec["cpu_percent"]),
+                n(&spec["host_memory_mib"]) + fenders_node_protocol::model::WORKER_OVERHEAD_MIB,
+            );
             let _admitted = {
                 let mut admitting = lock(&self.admitting)?;
                 let (mut cpu, mut memory) = *admitting;
@@ -838,7 +841,10 @@ impl Agent {
                             Some(shape) => *shape,
                             None => {
                                 let (cpu, memory) = self.node.shape(id).unwrap_or((0, 0));
-                                let shape = (cpu, memory + 24);
+                                let shape = (
+                                    cpu,
+                                    memory + fenders_node_protocol::model::WORKER_OVERHEAD_MIB,
+                                );
                                 shapes.insert(id.to_owned(), shape);
                                 shape
                             }
@@ -1012,6 +1018,9 @@ impl Agent {
         }
     }
     async fn prewarm_one(&self) {
+        let Ok(_permit) = self.maintenance.admit() else {
+            return;
+        };
         let wanted = match lock(&self.prewarm) {
             Ok(wanted) => wanted.clone(),
             Err(_) => return,
@@ -1172,7 +1181,9 @@ impl Agent {
             *lock(&self.prewarm)? = digests
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+                .filter(|d| {
+                    d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
                 .map(|d| (d.to_owned(), scopes[d].as_str().map(str::to_owned)))
                 .collect();
         }

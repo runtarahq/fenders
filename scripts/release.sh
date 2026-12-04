@@ -17,8 +17,8 @@ if [[ ! $bump =~ ^(patch|minor|major)$ ]]; then
     exit 1
 fi
 
-if ! git diff --quiet || ! git diff --cached --quiet; then
-    echo "Error: Working tree is not clean. Commit or stash your changes first." >&2
+if [[ -n $(git status --porcelain) ]]; then
+    echo "Error: Working tree is not clean (including untracked files). Commit, stash, or remove untracked files first." >&2
     exit 1
 fi
 
@@ -79,7 +79,13 @@ for lock in $(git ls-files '*/Cargo.lock'); do
     "$cargo" metadata --locked --format-version 1 --manifest-path "$manifest" >/dev/null
 done
 
-git add -A
+staged=(VERSION Cargo.lock crates/fenders-control-plane/static/api/openapi.json crates/*/Cargo.toml)
+for lock in $(git ls-files '*/Cargo.lock'); do
+    manifest=$(dirname "$lock")/Cargo.toml
+    grep -q 'path *= *"[./]*crates/' "$manifest" || continue
+    staged+=("$lock")
+done
+git add -- "${staged[@]}"
 git commit -m "Release $version"
 trap - ERR
 git tag "$tag"

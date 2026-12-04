@@ -52,6 +52,7 @@ fn migrations() -> Vec<(String, Vec<&'static str>)> {
     let app_takeovers = [include_str!("../sql/app_takeovers.sql")];
     let edge_seen = [include_str!("../sql/edge_seen.sql")];
     let release_guard = [include_str!("../sql/release_guard.sql")];
+    let input_retention_closed = [include_str!("../sql/input_retention_closed_budgets.sql")];
     vec![
         (
             digest(format!("{SCHEMA}\0{}", BASELINE.join("\0"))),
@@ -87,23 +88,28 @@ fn migrations() -> Vec<(String, Vec<&'static str>)> {
         (digest(app_takeovers[0]), app_takeovers.to_vec()),
         (digest(edge_seen[0]), edge_seen.to_vec()),
         (digest(release_guard[0]), release_guard.to_vec()),
+        (
+            digest(input_retention_closed[0]),
+            input_retention_closed.to_vec(),
+        ),
     ]
 }
 
 /// Whether the database has exactly the migrations this binary knows, for a
 /// process that does not apply them.
 pub(crate) async fn verify(tx: &mut Tx) -> Result<()> {
-    let applied: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT version,checksum FROM control_schema_migrations ORDER BY version LIMIT 64",
-    )
-    .fetch_all(&mut **tx)
-    .await?;
+    let applied: Vec<(i64, String)> =
+        sqlx::query_as("SELECT version,checksum FROM control_schema_migrations ORDER BY version")
+            .fetch_all(&mut **tx)
+            .await?;
     let known = migrations();
     if applied.len() != known.len()
         || applied
             .iter()
-            .zip(known.iter())
-            .any(|((version, checksum), (expected, _))| checksum != expected || *version < 1)
+            .enumerate()
+            .any(|(index, (version, checksum))| {
+                *version != index as i64 + 1 || *checksum != known[index].0
+            })
     {
         return Err(Error::invalid(
             "the database's schema is not this binary's: migrate it with the control plane first",
@@ -124,11 +130,10 @@ pub(crate) async fn apply(tx: &mut Tx) -> Result<()> {
     // Keep the qualified baseline immutable. Main's HTTP-run schema is a new
     // additive migration, including when upgrading an existing version-1 ledger.
     let migrations = migrations();
-    let applied: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT version,checksum FROM control_schema_migrations ORDER BY version LIMIT 64",
-    )
-    .fetch_all(&mut **tx)
-    .await?;
+    let applied: Vec<(i64, String)> =
+        sqlx::query_as("SELECT version,checksum FROM control_schema_migrations ORDER BY version")
+            .fetch_all(&mut **tx)
+            .await?;
     if applied.len() > migrations.len()
         || applied
             .iter()

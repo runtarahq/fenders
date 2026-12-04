@@ -4,11 +4,18 @@ use fenders_node_protocol::error::{Error, Result};
 
 /// A guest path that cannot leave the route's prefix on the peer, however the
 /// peer decodes it. Decoded once, it must be rooted and hold no `%` (so no
-/// double encoding), `;` (no path parameters), backslash or control character,
-/// and no `.` or `..` segment; an encoded `/` is refused outright.
-pub fn confined(path_and_query: &str) -> Result<&str> {
+/// double encoding), `;` (no path parameters), backslash, duplicate slash or
+/// control character, and no `.` or `..` segment; an encoded `/` is refused
+/// outright.
+///
+/// Returns `(decoded_path, canonical_path_and_query)` so callers authorize
+/// against the decoded path and forward an unambiguously canonical target.
+pub fn confined(path_and_query: &str) -> Result<(String, String)> {
     let invalid = || Error::invalid("host-bound request path escapes its route");
-    let path = path_and_query.split('?').next().unwrap_or_default();
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (path_and_query, None),
+    };
     if path.to_ascii_lowercase().contains("%2f") {
         return Err(invalid());
     }
@@ -30,6 +37,7 @@ pub fn confined(path_and_query: &str) -> Result<&str> {
         decoded.push(value);
     }
     if decoded.first() != Some(&b'/')
+        || decoded.windows(2).any(|w| w == b"//")
         || decoded
             .iter()
             .any(|b| matches!(b, b'%' | b';' | b'\\') || b.is_ascii_control())
@@ -39,7 +47,41 @@ pub fn confined(path_and_query: &str) -> Result<&str> {
     {
         return Err(invalid());
     }
-    Ok(path_and_query)
+    let decoded_str = String::from_utf8(decoded).map_err(|_| invalid())?;
+    let mut canonical = String::with_capacity(decoded_str.len());
+    for byte in decoded_str.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'/' | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b'='
+                    | b':'
+                    | b'@'
+            )
+        {
+            canonical.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(canonical, "%{byte:02X}");
+        }
+    }
+    if let Some(query) = query {
+        canonical.push('?');
+        canonical.push_str(query);
+    }
+    Ok((decoded_str, canonical))
 }
 
 #[cfg(test)]
@@ -47,17 +89,26 @@ mod tests {
     use super::confined;
     #[test]
     fn paths_cannot_leave_their_route() {
-        for good in [
-            "/",
-            "/v1/run",
-            "/v1/run?step=1&next=..%2Fx",
-            "/a.b/c..d",
-            "/a%20b",
+        for (good, decoded, canonical) in [
+            ("/", "/", "/"),
+            ("/v1/run", "/v1/run", "/v1/run"),
+            (
+                "/v1/run?step=1&next=..%2Fx",
+                "/v1/run",
+                "/v1/run?step=1&next=..%2Fx",
+            ),
+            ("/a.b/c..d", "/a.b/c..d", "/a.b/c..d"),
+            ("/a%20b", "/a b", "/a%20b"),
+            ("/v1/run/%65gress", "/v1/run/egress", "/v1/run/egress"),
         ] {
-            assert!(confined(good).is_ok(), "{good}");
+            let (got_decoded, got_canonical) = confined(good).unwrap();
+            assert_eq!(got_decoded, decoded, "{good}");
+            assert_eq!(got_canonical, canonical, "{good}");
         }
         for bad in [
             "v1",
+            "//v1/run/egress",
+            "/v1//run/egress",
             "/..",
             "/v1/../x",
             "/v1/./x",

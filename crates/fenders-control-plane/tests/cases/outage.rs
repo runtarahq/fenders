@@ -410,3 +410,191 @@ async fn a_pool_kept_busy_is_not_an_outage() {
     drop(held);
     l.finish().await;
 }
+
+/// During a database outage, a non-owning edge falls back to its cached
+/// `gateway.owners` entry and continues forwarding requests for foreign apps
+/// to the owning edge instead of failing `(N-1)/N` of requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foreign_owner_forwards_using_cached_owner_during_database_outage() {
+    use fenders_control_plane::{
+        forward::Forwarder,
+        http_exchange::frame,
+        pki,
+        run_channel::{self, RunChannel},
+    };
+    use std::collections::BTreeMap;
+    let l = Lab::new().await;
+    let certs = tempfile::tempdir().unwrap();
+    let pins = pki::create(
+        certs.path(),
+        &BTreeMap::from([
+            ("owner".into(), vec!["127.0.0.1".into()]),
+            ("passer".into(), vec!["127.0.0.1".into()]),
+        ]),
+    )
+    .unwrap();
+    let file = |name: &str| certs.path().join(name);
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = port.local_addr().unwrap();
+    let owner_id = s(&l
+        .store
+        .register_edge_keyed(
+            &l.operator,
+            json!({
+                "name": "outage-owner",
+                "cert_sha256": s(&pins["owner"]),
+                "endpoint": format!("https://127.0.0.1:{}", address.port())
+            }),
+            None,
+        )
+        .await
+        .unwrap()["id"])
+    .to_owned();
+    let passer_id = s(&l
+        .store
+        .register_edge_keyed(
+            &l.operator,
+            json!({
+                "name": "outage-passer",
+                "cert_sha256": s(&pins["passer"]),
+                "endpoint": "https://127.0.0.1:1"
+            }),
+            None,
+        )
+        .await
+        .unwrap()["id"])
+    .to_owned();
+    let channel = || RunChannel::new("https://edges.test:9093", "fixture ca".into(), None).unwrap();
+    let owner = Store::from_pool(l.store.pool.clone(), l.root.path())
+        .unwrap()
+        .serving(Serves::Edge)
+        .as_edge(owner_id.clone())
+        .with_forwarder(
+            Forwarder::new(&file("ca.pem"), &file("owner.pem"), &file("owner.key")).unwrap(),
+        )
+        .with_run_channel(channel());
+    let proxy = Proxy::to(database()).await;
+    let passer = edge_through(&l, &proxy, std::time::Duration::from_secs(600))
+        .await
+        .as_edge(passer_id)
+        .with_forwarder(
+            Forwarder::new(&file("ca.pem"), &file("passer.pem"), &file("passer.key")).unwrap(),
+        )
+        .with_run_channel(channel());
+    let state = |store: &Store| api::ApiState {
+        store: store.clone(),
+        domain: "apps.test".into(),
+        tls: None,
+    };
+    let config = fenders_control_plane::transport::server_config(
+        &file("owner.pem"),
+        &file("owner.key"),
+        Some(&file("ca.pem")),
+    )
+    .unwrap();
+    let serving = tokio::spawn(fenders_control_plane::stream_listener::serve(
+        port,
+        config,
+        fenders_control_plane::forward::router(state(&owner)),
+        std::future::pending(),
+    ));
+    owner.flush_gateway().await.unwrap();
+    let node = l.node("outage-forward-worker").await;
+    let route = l.web_app("web", "apps.test").await;
+    let host = s(&route["hostname"]).to_owned();
+    l.store.schedule().await.unwrap();
+    let all = l
+        .store
+        .resources(&l.operator, &l.tenant, &l.project, "executions", None)
+        .await
+        .unwrap();
+    l.report(&node, &all[0], "running", 1).await;
+    let e = &all[0];
+    let (id, generation) = (s(&e["id"]).to_owned(), n(&e["generation"]));
+    let bearer = s(&l
+        .store
+        .clone()
+        .with_run_channel(channel())
+        .assignment(s(&node["id"]), &id, generation)
+        .await
+        .unwrap()["spec"]["channel"]["credential"])
+    .to_owned();
+    let answer_once = |owner: Store, id: String, bearer: String| {
+        tokio::spawn(async move {
+            let rc = run_channel::router(owner);
+            let next = rc
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/run/{id}/{generation}/v1/run/http/next"))
+                        .header("Authorization", format!("Bearer {bearer}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(next.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(next.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let (head, _) = fenders_control_plane::http_exchange::unframe(&bytes).unwrap();
+            let req_id = s(&head["id"]).to_owned();
+            let resp = rc
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!(
+                            "/run/{id}/{generation}/v1/run/http/response/{req_id}"
+                        ))
+                        .header("Authorization", format!("Bearer {bearer}"))
+                        .body(Body::from(frame(
+                            &json!({"status": 200, "headers": {}}),
+                            b"ok",
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        })
+    };
+
+    // First request while DB is up populates `passer.gateway.owners` + `owner` gate.
+    let shim1 = answer_once(owner.clone(), id.clone(), bearer.clone());
+    let gw = api::gateway(state(&passer));
+    let first = gw
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("host", &host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    shim1.await.unwrap();
+
+    // Cut the DB connection on `passer` and let `FRESH` (2s) expire.
+    proxy.cut();
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    // Second request must still forward to `owner` using cached `owners`.
+    let shim2 = answer_once(owner.clone(), id.clone(), bearer.clone());
+    let second = gw
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("host", &host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::OK);
+    shim2.await.unwrap();
+
+    serving.abort();
+    l.finish().await;
+}

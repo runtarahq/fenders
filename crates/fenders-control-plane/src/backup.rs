@@ -47,12 +47,15 @@ pub fn key(path: &Path) -> Result<[u8; 32]> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
         return Err(Error::invalid(
-            "backup key must be a regular file with no group or other access",
+            "backup key must be a private owned regular file",
         ));
     }
     let mut bytes = Vec::new();
@@ -103,7 +106,7 @@ fn cipher(key: &[u8; 32], salt: &[u8]) -> Result<Aes256Gcm> {
         .expand(MAGIC, &mut derived)
         .map_err(|_| Error::internal())?;
     let cipher = Aes256Gcm::new_from_slice(&derived).map_err(|_| Error::internal())?;
-    derived.fill(0);
+    crate::store::zeroize(&mut derived);
     Ok(cipher)
 }
 pub fn encrypt(source: &Path, destination: &Path, key: &[u8; 32]) -> Result<()> {
@@ -550,7 +553,7 @@ UPDATE public_egress_policy SET enabled=false,revision=revision+1,updated=now();
 UPDATE execution_https_bindings SET fenced=true,updated=now();
 UPDATE artifact_validations SET state='pending',generation=generation+1,node_id=NULL,node_boot=NULL,lease_until=NULL,available_at=now(),error='compiler-unavailable',updated=now() WHERE state='validating';
 UPDATE apps SET desired='stopped',revision=revision+1,updated=now();
-UPDATE app_http SET state='disabled',reason='restored-control-plane',blocked=false,execution_id=NULL,generation=LEAST(generation::bigint+1,2147483647)::integer,drain_until=NULL,ready_until=NULL,restart_after=NULL,idle_draining=false,last_activity=now(),updated=now();
+UPDATE app_http SET state='disabled',reason='restored-control-plane',blocked=false,execution_id=NULL,candidate_execution_id=NULL,candidate_until=NULL,generation=LEAST(generation::bigint+1,2147483647)::integer,drain_until=NULL,ready_until=NULL,restart_after=NULL,idle_draining=false,last_activity=now(),updated=now();
 UPDATE app_releases SET state='failed',reason='restored-control-plane',updated=now() WHERE state='preparing';
 UPDATE app_schedules SET next_at=NULL,updated=now();
 UPDATE app_runs SET admission='cancelled',admission_reason='restored-control-plane',admission_updated=now() WHERE admission='pending';
@@ -560,28 +563,23 @@ DO $http_runs$ BEGIN
   UPDATE app_http_runs SET state=CASE WHEN started_at IS NULL THEN 'failed' ELSE 'unknown' END,finished_at=clock_timestamp() WHERE finished_at IS NULL;
  END IF;
 END $http_runs$;
-DELETE FROM ingress_reservations WHERE app_id IS NOT NULL AND execution_id IS NULL;
-UPDATE recovery_barrier SET active=true WHERE singleton;
-UPDATE credentials SET revoked=true;
-UPDATE nodes SET disabled=true,draining=true,observed_runtime_digest=NULL;
-UPDATE deployments SET desired='stopped';
-UPDATE executions SET desired='stopped',generation=generation+1,state='unreachable' WHERE reserved;
-UPDATE executions SET log_ingestion_fenced=true;
-UPDATE operations SET state='failed',error='restored-control-plane-requires-reconciliation' WHERE state='pending';
-UPDATE public_egress_policy SET enabled=false,revision=revision+1,updated=now();
-UPDATE execution_https_bindings SET fenced=true,updated=now();
-UPDATE artifact_validations SET state='pending',generation=generation+1,node_id=NULL,node_boot=NULL,lease_until=NULL,available_at=now(),error='compiler-unavailable',updated=now() WHERE state='validating';
-UPDATE apps SET desired='stopped',revision=revision+1,updated=now();
-UPDATE app_http SET state='disabled',reason='restored-control-plane',blocked=false,execution_id=NULL,generation=LEAST(generation::bigint+1,2147483647)::integer,drain_until=NULL,ready_until=NULL,restart_after=NULL,idle_draining=false,last_activity=now(),updated=now();
-UPDATE app_releases SET state='failed',reason='restored-control-plane',updated=now() WHERE state='preparing';
-UPDATE app_schedules SET next_at=NULL,updated=now();
-UPDATE app_runs SET admission='cancelled',admission_reason='restored-control-plane',admission_updated=now() WHERE admission='pending';
-UPDATE app_run_dispatch SET state='cancelled',last_error='restored-control-plane',updated=now() WHERE state='pending';
-DO $http_runs$ BEGIN
- IF to_regclass('app_http_runs') IS NOT NULL THEN
-  UPDATE app_http_runs SET state=CASE WHEN started_at IS NULL THEN 'failed' ELSE 'unknown' END,finished_at=clock_timestamp() WHERE finished_at IS NULL;
+DO $edges$ BEGIN
+ IF to_regclass('app_edges') IS NOT NULL THEN
+  DELETE FROM app_edges;
  END IF;
-END $http_runs$;
+ IF to_regclass('edges') IS NOT NULL THEN
+  UPDATE edges SET deleted=true,draining=true,name='deleted-'||id,cert_sha256='deleted-'||id WHERE NOT deleted;
+ END IF;
+ IF to_regclass('edge_limit_shares') IS NOT NULL THEN
+  DELETE FROM edge_limit_shares;
+ END IF;
+ IF to_regclass('gateway_observations') IS NOT NULL THEN
+  DELETE FROM gateway_observations;
+ END IF;
+ IF to_regclass('gateway_sessions') IS NOT NULL THEN
+  DELETE FROM gateway_sessions;
+ END IF;
+END $edges$;
 DELETE FROM ingress_reservations WHERE app_id IS NOT NULL AND execution_id IS NULL;
 UPDATE recovery_barrier SET active=true,backup_id='{id}',restored=now(),activated=NULL WHERE singleton;
 INSERT INTO audit(actor,action,detail) VALUES('restore','control.restore','{{"backup_id":"{id}"}}');

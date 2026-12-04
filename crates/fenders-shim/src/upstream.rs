@@ -84,8 +84,9 @@ enum Sender {
 
 impl Upstream {
     pub fn new(channel: &Channel) -> Result<Self, String> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
         let mut roots = rustls::RootCertStore::empty();
-        for cert in rustls_pemfile::certs(&mut channel.ca_pem.as_bytes()) {
+        for cert in CertificateDer::pem_slice_iter(channel.ca_pem.as_bytes()) {
             roots
                 .add(cert.map_err(|_| "channel trust: invalid CA PEM".to_owned())?)
                 .map_err(|_| "channel trust: invalid CA certificate".to_owned())?;

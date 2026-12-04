@@ -182,8 +182,9 @@ impl PublicEgress {
             .collect::<Result<Vec<_>>>()?;
         let mut roots = rustls::RootCertStore::empty();
         if let Some(pem) = &config.dns_ca_pem {
-            let certificates = rustls_pemfile::certs(&mut pem.as_bytes())
-                .collect::<std::io::Result<Vec<_>>>()
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            let certificates = CertificateDer::pem_slice_iter(pem.as_bytes())
+                .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|_| Error::invalid("invalid DNS CA"))?;
             if certificates.is_empty() || certificates.len() > 16 {
                 return Err(Error::invalid("invalid DNS CA"));

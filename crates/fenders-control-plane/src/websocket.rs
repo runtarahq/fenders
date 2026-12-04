@@ -57,6 +57,33 @@ use tokio::sync::mpsc;
 pub const ORIGIN: &str = "http://fenders.internal";
 /// Paths under this are the platform's: events go to them, clients cannot.
 pub const RESERVED: &str = "/_fenders/";
+
+/// Whether `path` targets the platform-reserved `/_fenders` namespace before or
+/// after percent-decoding and dot-segment / duplicate-slash normalization.
+pub fn is_reserved_path(path: &str) -> bool {
+    fn normalized_reserved(raw: &str) -> bool {
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in raw.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    segments.pop();
+                }
+                other => segments.push(other),
+            }
+        }
+        segments
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case("_fenders"))
+    }
+    if normalized_reserved(path) {
+        return true;
+    }
+    match percent_encoding::percent_decode_str(path).decode_utf8() {
+        Ok(decoded) => normalized_reserved(&decoded),
+        Err(_) => true,
+    }
+}
 /// The largest message, either way.
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 /// Connections one app and one workspace may have open.
@@ -284,7 +311,44 @@ async fn event(
 
 /// Answers a client's request for a WebSocket to the app at `host`.
 pub async fn accept(state: ApiState, host: String, request: Request) -> Result<Response> {
+    let _permit = crate::api::acquire_gateway_permit()?;
     let (mut parts, _) = request.into_parts();
+    // Validate the RFC 6455 upgrade headers before touching the database or
+    // admission state, so spoofed `Upgrade: websocket` requests cannot bypass
+    // gateway caches and rate limits to hammer PostgreSQL.
+    if parts.method != axum::http::Method::GET
+        || !wanted(&parts.headers)
+        || parts
+            .headers
+            .get(header::SEC_WEBSOCKET_VERSION)
+            .and_then(|v| v.to_str().ok())
+            != Some("13")
+        || !parts
+            .headers
+            .get(header::SEC_WEBSOCKET_KEY)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|k| !k.is_empty())
+    {
+        return Err(Error::invalid("not a WebSocket request"));
+    }
+    if state.store.gateway.outage.past_bound() {
+        return Err(Error::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service unavailable",
+        ));
+    }
+    match state.store.ingress_hosts.get(&host) {
+        Some(None) => {
+            return Err(Error::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service unavailable",
+            ));
+        }
+        Some(Some((tenant, limit))) if state.store.http_rates.exhausted(&tenant, limit) => {
+            return Err(crate::db::quota("ingress allowance exhausted"));
+        }
+        _ => {}
+    }
     let app = state.store.websocket_app(&host).await?.ok_or_else(|| {
         Error::new(
             StatusCode::UPGRADE_REQUIRED,
@@ -320,7 +384,16 @@ pub async fn accept(state: ApiState, host: String, request: Request) -> Result<R
     }
     let workspace = match state.store.gateway.shares.of(&app.1) {
         Some(share) => share.connections,
-        None => MAX_PER_WORKSPACE as i64,
+        None => match state.store.retake_share(&app.1, None).await {
+            Some((share, _)) => share.connections,
+            None => {
+                let _ = event(&state, &host, &id, "disconnect", None, None, Bytes::new()).await;
+                return Err(Error::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "gateway capacity unavailable",
+                ));
+            }
+        },
     };
     let Some(pushed) = state
         .store
@@ -427,6 +500,20 @@ async fn serve(
                         let _ = socket.send(closing(1013, "try again later")).await;
                         break;
                     }
+                    // Suspended workspace or deleted/disabled app: close the socket.
+                    Err(error) if error.status == StatusCode::FORBIDDEN => {
+                        let _ = socket.send(closing(1008, "workspace suspended")).await;
+                        break;
+                    }
+                    Err(error)
+                        if matches!(
+                            error.status,
+                            StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
+                        ) =>
+                    {
+                        let _ = socket.send(closing(1001, "app unavailable")).await;
+                        break;
+                    }
                     Err(_) => {}
                 }
             }
@@ -507,8 +594,20 @@ impl crate::store::Store {
             db::{optional, s},
         };
         let mut tx = self.transaction(false, false).await?;
-        Ok(optional(&mut tx,"SELECT a.id,a.tenant_id,a.project_id FROM app_http h JOIN apps a ON a.id=h.app_id JOIN app_triggers t ON t.app_id=a.id WHERE h.hostname=$1 AND a.desired='enabled' AND t.http AND a.configuration->>'websocket'='true'",args![host]).await?
+        Ok(optional(&mut tx,"SELECT a.id,a.tenant_id,a.project_id FROM app_http h JOIN apps a ON a.id=h.app_id JOIN app_triggers t ON t.app_id=a.id JOIN tenants w ON w.id=a.tenant_id WHERE h.hostname=$1 AND NOT a.deleted AND a.desired='enabled' AND t.http AND a.configuration->>'websocket'='true' AND w.deleted_at IS NULL AND w.lifecycle_state='active'",args![host]).await?
             .map(|a| (s(&a["id"]).to_owned(), s(&a["tenant_id"]).to_owned(), s(&a["project_id"]).to_owned())))
+    }
+
+    /// Whether `tenant` is active (neither suspended nor deleted).
+    pub(crate) async fn websocket_workspace_active(&self, tenant: &str) -> Result<bool> {
+        let mut tx = self.transaction(false, false).await?;
+        let active: Option<bool> = sqlx::query_scalar(
+            "SELECT lifecycle_state='active' FROM tenants WHERE id=$1 AND deleted_at IS NULL",
+        )
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await?;
+        Ok(active.unwrap_or(false))
     }
 
     /// The app an execution belongs to, when that app accepts WebSocket
@@ -593,9 +692,11 @@ impl crate::store::Store {
         let status = refused
             .map(|status| status.as_u16())
             .filter(|status| (200..=599).contains(status));
-        let mut tx = self.watched_transaction().await?;
+        // Per-connection row writes are keyed by unique id and do not contend
+        // on the global mutation advisory lock.
+        let mut tx = self.transaction(false, false).await?;
         exec(&mut tx,"INSERT INTO app_http_runs(id,tenant_id,project_id,app_id,release_id,method,path,state,http_status,started_at,finished_at,websocket,session_id) SELECT $1,a.tenant_id,a.project_id,a.id,COALESCE(a.active_release_id,a.target_release_id),'GET',$3,CASE WHEN $4 THEN 'failed' ELSE 'running' END,$5::integer,clock_timestamp(),CASE WHEN $4 THEN clock_timestamp() END,'{}'::jsonb,$6 FROM apps a WHERE a.id=$2 AND COALESCE(a.active_release_id,a.target_release_id) IS NOT NULL ON CONFLICT(id) DO NOTHING",args![id,app,path,refused.is_some(),status,self.gateway.session()]).await?;
-        self.commit_watched(tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -605,9 +706,9 @@ impl crate::store::Store {
     pub async fn websocket_closed(&self, id: &str, passed: [u64; 4]) -> Result<()> {
         use crate::{args, db::exec};
         let counts = serde_json::json!({"messages_in":passed[0],"bytes_in":passed[1],"messages_out":passed[2],"bytes_out":passed[3]});
-        let mut tx = self.watched_transaction().await?;
+        let mut tx = self.transaction(false, false).await?;
         exec(&mut tx,"UPDATE app_http_runs SET state='succeeded',finished_at=clock_timestamp(),websocket=$2 WHERE id=$1 AND websocket IS NOT NULL AND finished_at IS NULL",args![id,counts]).await?;
-        self.commit_watched(tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -634,9 +735,9 @@ impl crate::store::Store {
         if lost.is_empty() {
             return Ok(());
         }
-        let mut tx = self.watched_transaction().await?;
+        let mut tx = self.transaction(false, false).await?;
         exec(&mut tx,"UPDATE app_http_runs SET state='unknown',finished_at=clock_timestamp() WHERE websocket IS NOT NULL AND finished_at IS NULL AND id=ANY(ARRAY(SELECT jsonb_array_elements_text($1)))",args![serde_json::json!(lost)]).await?;
-        self.commit_watched(tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -652,10 +753,26 @@ impl crate::store::Store {
         let mut tx = self.transaction(false, false).await?;
         Self::project(&mut tx, p, tenant, project, false).await?;
         let found = Self::app_row(&mut tx, tenant, project, app).await?;
-        let open = self.sockets.list(app);
-        let connections = rows(&mut tx,"SELECT id,path,created AS opened FROM app_http_runs WHERE app_id=$1 AND websocket IS NOT NULL AND finished_at IS NULL AND id=ANY(ARRAY(SELECT jsonb_array_elements_text($2))) ORDER BY created,id",args![app,serde_json::json!(open)]).await?;
+        let (open_count, connections) = if self.serves == crate::store::Serves::Control {
+            // In split mode, WebSocket connections live on edge processes; read
+            // open rows belonging to live gateway sessions from PostgreSQL.
+            let connections = rows(
+                &mut tx,
+                &format!(
+                    "SELECT r.id,r.path,r.created AS opened FROM app_http_runs r JOIN gateway_sessions g ON g.id=r.session_id WHERE r.app_id=$1 AND r.websocket IS NOT NULL AND r.finished_at IS NULL AND g.seen>clock_timestamp()-interval '{}' ORDER BY r.created,r.id",
+                    crate::gateway::SESSION_DEAD
+                ),
+                args![app],
+            )
+            .await?;
+            (connections.len(), connections)
+        } else {
+            let open = self.sockets.list(app);
+            let connections = rows(&mut tx,"SELECT id,path,created AS opened FROM app_http_runs WHERE app_id=$1 AND websocket IS NOT NULL AND finished_at IS NULL AND id=ANY(ARRAY(SELECT jsonb_array_elements_text($2))) ORDER BY created,id",args![app,serde_json::json!(open)]).await?;
+            (open.len(), connections)
+        };
         Ok(
-            serde_json::json!({"enabled":found["configuration"]["websocket"]==true,"open":open.len(),"connections":connections}),
+            serde_json::json!({"enabled":found["configuration"]["websocket"]==true,"open":open_count,"connections":connections}),
         )
     }
 }

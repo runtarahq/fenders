@@ -11,9 +11,9 @@
 // ceiling to reach, 0 when none waits.
 #define METER_PERIOD_NS 50000000L
 static uint64_t network_tx_inflight,network_refusals,network_tx_wanted,network_tx_waiting,network_budget_wait;
-static int meter_fd=-1;
+static _Atomic int meter_fd=-1;
 static _Atomic int meter_dirty;
-static void network_refused(uint64_t reason) {network_refusals|=reason;}
+static void network_refused(uint64_t reason) {__atomic_store_n(&network_refusals,network_refusals|reason,__ATOMIC_RELAXED);}
 static void network_publish_locked(void) {atomic_store(&meter_dirty,1);}
 // Set under fd_lock as the VMM exits: no write is admitted after the totals
 // its last line gives.
@@ -31,16 +31,17 @@ static int meter_line(char *line,size_t capacity,const char *kind,uint64_t unset
     line[length++]='\n';return length;
 }
 static void meter_write_line(const char *kind,uint64_t unsettled) {
+    int fd=atomic_load(&meter_fd);if(fd<0)return;
     char line[128];int length=meter_line(line,sizeof(line),kind,unsettled);
     // A full pipe drops this line: the next carries the same totals and more.
-    if(write(meter_fd,line,(size_t)length)<0 && errno!=EAGAIN)meter_fd=-1;
+    if(write(fd,line,(size_t)length)<0 && errno!=EAGAIN)atomic_store(&meter_fd,-1);
 }
 static void meter_write(const char *kind) {meter_write_line(kind,0);}
 static void *meter_thread(void *unused) {
     (void)unused;
     for(;;) {
         struct timespec tick={.tv_nsec=METER_PERIOD_NS};nanosleep(&tick,NULL);
-        if(meter_fd>=0 && atomic_exchange(&meter_dirty,0))meter_write("meter");
+        if(atomic_load(&meter_fd)>=0 && atomic_exchange(&meter_dirty,0))meter_write("meter");
     }
     return NULL;
 }
@@ -51,12 +52,14 @@ static void *meter_thread(void *unused) {
 // again, may hold fd_lock; the lock is waited for briefly, and without it the
 // line says a write is in flight, which a reader takes as incomplete.
 static void meter_final(void) {
+    network_changed_ready();
     struct timespec until;clock_gettime(CLOCK_REALTIME,&until);
     until.tv_nsec+=100000000;if(until.tv_nsec>=1000000000){until.tv_nsec-=1000000000;++until.tv_sec;}
     int held=!pthread_mutex_timedlock(&fd_lock,&until);
     if(held)network_closed=1;
-    struct pollfd ready={.fd=meter_fd,.events=POLLOUT};
-    if(meter_fd>=0 && poll(&ready,1,100)==1)meter_write_line("final",held?0:1);
+    int fd=atomic_load(&meter_fd);
+    struct pollfd ready={.fd=fd,.events=POLLOUT};
+    if(fd>=0 && poll(&ready,1,100)==1)meter_write_line("final",held?0:1);
     if(held){pthread_cond_broadcast(&network_changed);pthread_mutex_unlock(&fd_lock);}
 }
 static void network_meter_start(void) {
@@ -65,10 +68,10 @@ static void network_meter_start(void) {
     if(errno || !*text || *end || fd<3 || fd>INT_MAX || fstat((int)fd,&info) || !S_ISFIFO(info.st_mode)) {
         fprintf(DIAGNOSTICS,"invalid inherited meter pipe\n");exit(2);
     }
-    meter_fd=(int)fd;
     // A reader that went away ends the meter (EPIPE), never the VMM.
     signal(SIGPIPE,SIG_IGN);
-    if(fcntl(meter_fd,F_SETFD,FD_CLOEXEC) || fcntl(meter_fd,F_SETFL,fcntl(meter_fd,F_GETFL)|O_NONBLOCK))fail("meter pipe");
+    if(fcntl((int)fd,F_SETFD,FD_CLOEXEC) || fcntl((int)fd,F_SETFL,fcntl((int)fd,F_GETFL)|O_NONBLOCK))fail("meter pipe");
+    atomic_store(&meter_fd,(int)fd);
     meter_write("meter");
     atexit(meter_final);
     pthread_t thread;int error=pthread_create(&thread,NULL,meter_thread,NULL);
@@ -89,6 +92,7 @@ static uint64_t network_budget_shortfall_locked(size_t size) {
 static long network_begin_tx(struct descriptor *desc,size_t size) {
     if(size>(size_t)SSIZE_MAX)return -EINVAL;
     if(!desc->network)return 0;
+    network_changed_ready();
     pthread_mutex_lock(&fd_lock);
     long error=0;
     if(desc->network->revoked || network_closed)error=-EBADF;
@@ -104,10 +108,10 @@ static long network_begin_tx(struct descriptor *desc,size_t size) {
             if(wanted>network_tx_wanted) {
                 __atomic_store_n(&network_tx_wanted,wanted,__ATOMIC_RELAXED);
                 // Said at once: the grant is asked for while this write waits.
-                if(meter_fd>=0)meter_write("meter");
+                if(atomic_load(&meter_fd)>=0)meter_write("meter");
             }
             ++network_tx_waiting;
-            struct timespec tick;clock_gettime(CLOCK_REALTIME,&tick);
+            struct timespec tick;clock_gettime(CLOCK_MONOTONIC,&tick);
             uint64_t left=until-now;if(left>20000000)left=20000000;
             tick.tv_nsec+=(long)left;if(tick.tv_nsec>=1000000000){tick.tv_nsec-=1000000000;++tick.tv_sec;}
             pthread_cond_timedwait(&network_changed,&fd_lock,&tick);
@@ -118,6 +122,6 @@ static long network_begin_tx(struct descriptor *desc,size_t size) {
     }
     if(error){pthread_mutex_unlock(&fd_lock);network_publish_locked();return error;}
     network_tx_reserved+=size;
-    ++network_tx_inflight;network_publish_locked();
+    __atomic_store_n(&network_tx_inflight,network_tx_inflight+1,__ATOMIC_RELAXED);network_publish_locked();
     pthread_mutex_unlock(&fd_lock);return 0;
 }

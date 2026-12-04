@@ -1,7 +1,7 @@
 //! Bounded origin-specific CA transport shared by the node and kernel-free
 //! runtime. This selects trust; it does not authorize destinations or skip TLS.
-pub const MAX_POLICY_BYTES: usize = 2048;
-pub const MAX_GUEST_ENV_BYTES: usize = 4096;
+pub const MAX_POLICY_BYTES: usize = 8192;
+pub const MAX_GUEST_ENV_BYTES: usize = 16384;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct InvalidPolicy;
@@ -78,6 +78,12 @@ mod tests {
                 ("https://service.test:8443", vec![0xbe, 0xef])
             ]
         );
+        // Standard RSA-2048/4096 CA certificates (~1.2–2 KiB DER, 2400–4000 hex chars) fit cleanly.
+        let rsa_hex = "ab".repeat(1800);
+        let rsa_policy = format!("https://ca.internal:443={rsa_hex}");
+        let parsed = parse(&rsa_policy).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].1.len(), 1800);
     }
     #[test]
     fn policy_rejects_ambiguous_unbounded_and_malformed_entries() {

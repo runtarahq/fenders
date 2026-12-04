@@ -4,7 +4,7 @@ static int ingress_fd=-1,control_fd=-1,host_origin_fd=-1;
 static _Atomic int application_idle;
 static int pause_requested;
 static pthread_mutex_t lifecycle_lock=PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t lifecycle_changed=PTHREAD_COND_INITIALIZER;
+static pthread_cond_t lifecycle_changed;
 #include "control_command.inc"
 
 static void lifecycle_kick(int signal_number) {
@@ -66,14 +66,14 @@ static void *lifecycle_control(void *unused) {
             if(!pause_requested && !atomic_load(&application_idle))error="application-busy";
             else {
                 pause_requested=1;
-                struct timespec until;clock_gettime(CLOCK_REALTIME,&until);until.tv_sec+=2;
+                struct timespec until;clock_gettime(CLOCK_MONOTONIC,&until);until.tv_sec+=2;
                 while(!lifecycle_all_parked()) {
                     for(unsigned i=0;i<thread_count;i++)if(virtual_threads[i].active && !virtual_threads[i].parked)
                         pthread_kill(virtual_threads[i].host_thread,SIGUSR1);
-                    struct timespec tick;clock_gettime(CLOCK_REALTIME,&tick);tick.tv_nsec+=20000000;
+                    struct timespec tick;clock_gettime(CLOCK_MONOTONIC,&tick);tick.tv_nsec+=20000000;
                     if(tick.tv_nsec>=1000000000){tick.tv_nsec-=1000000000;++tick.tv_sec;}
                     pthread_cond_timedwait(&lifecycle_changed,&lifecycle_lock,&tick);
-                    clock_gettime(CLOCK_REALTIME,&tick);
+                    clock_gettime(CLOCK_MONOTONIC,&tick);
                     if(tick.tv_sec>until.tv_sec || (tick.tv_sec==until.tv_sec && tick.tv_nsec>=until.tv_nsec)) {
                         error="quiescence-timeout";pause_requested=0;
                         pthread_cond_broadcast(&lifecycle_changed);break;
@@ -107,6 +107,10 @@ static int inherited_socket(const char *name,int type) {
     return (int)fd;
 }
 static void lifecycle_start(void) {
+    pthread_condattr_t attr;
+    if(pthread_condattr_init(&attr) || pthread_condattr_setclock(&attr,CLOCK_MONOTONIC) || pthread_cond_init(&lifecycle_changed,&attr))
+        fail("lifecycle condvar");
+    pthread_condattr_destroy(&attr);
     ingress_fd=inherited_socket("FENDERS_INGRESS_FD",SOCK_STREAM);
     // One stream to the node for the host-bound origin; the guest multiplexes over it.
     host_origin_fd=inherited_socket("FENDERS_HOST_ORIGIN_FD",SOCK_STREAM);

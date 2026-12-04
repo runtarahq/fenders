@@ -98,7 +98,7 @@ start_control() {
   # What an app's connections may name. The shipped policy for a public
   # deployment (deploy/systemd/external-network-public.json) with Docker's
   # bridge range left out of what is denied.
-  local special='["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","192.0.0.0/24","192.0.2.0/24","192.88.99.0/24","192.168.0.0/16","198.18.0.0/15","198.51.100.0/24","203.0.113.0/24","224.0.0.0/4","240.0.0.0/4"]'
+  local special='["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","168.63.129.16/32","169.254.0.0/16","192.0.0.0/24","192.0.2.0/24","192.31.196.0/24","192.52.193.0/24","192.88.99.0/24","192.168.0.0/16","192.175.48.0/24","198.18.0.0/15","198.51.100.0/24","203.0.113.0/24","224.0.0.0/4","240.0.0.0/4"]'
   [[ -f $state/external-network.json ]] || jq -n --argjson denied "$special" \
     '{allowed_cidrs:["0.0.0.0/0"],denied_cidrs:$denied}' > "$state/external-network.json"
   [[ -f $state/public-egress.json ]] || jq -n --argjson denied "$special" \

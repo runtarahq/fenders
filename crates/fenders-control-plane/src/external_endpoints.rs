@@ -218,13 +218,13 @@ impl Store {
         project: &str,
         name: &Value,
     ) -> Result<()> {
-        let existing = one(tx,"SELECT EXISTS(SELECT 1 FROM external_endpoints WHERE tenant_id=$1 AND project_id=$2 AND name=$3) OR EXISTS(SELECT 1 FROM external_https_endpoints WHERE tenant_id=$1 AND project_id=$2 AND name=$3) AS present",args![tenant,project,name]).await?;
+        let existing = one(tx,"SELECT EXISTS(SELECT 1 FROM external_endpoints WHERE tenant_id=$1 AND project_id=$2 AND name=$3 AND NOT deleted) OR EXISTS(SELECT 1 FROM external_https_endpoints WHERE tenant_id=$1 AND project_id=$2 AND name=$3 AND NOT deleted) AS present",args![tenant,project,name]).await?;
         if b(&existing["present"]) {
             return Err(
                 conflict("a connection with this name already exists").coded("already_exists")
             );
         }
-        let count = one(tx,"SELECT (SELECT count(*) FROM external_endpoints WHERE tenant_id=$1)+(SELECT count(*) FROM external_https_endpoints WHERE tenant_id=$1) n",args![tenant]).await?;
+        let count = one(tx,"SELECT (SELECT count(*) FROM external_endpoints WHERE tenant_id=$1 AND NOT deleted)+(SELECT count(*) FROM external_https_endpoints WHERE tenant_id=$1 AND NOT deleted) n",args![tenant]).await?;
         if n(&count["n"]) >= 256 {
             return Err(quota("external endpoint limit reached"));
         }
@@ -306,10 +306,10 @@ impl Store {
         if let Some(op) = Self::idem(&mut tx, tenant, project, key, &request).await? {
             return Ok(op);
         }
-        if let Some(https) = optional(&mut tx,"SELECT origin FROM external_https_endpoints WHERE id=$1 AND tenant_id=$2 AND project_id=$3",args![endpoint,tenant,project]).await? {
+        if let Some(https) = optional(&mut tx,"SELECT origin FROM external_https_endpoints WHERE id=$1 AND tenant_id=$2 AND project_id=$3 AND NOT deleted",args![endpoint,tenant,project]).await? {
             let in_use = one(&mut tx,"SELECT EXISTS(SELECT 1 FROM app_https_connections WHERE tenant_id=$1 AND project_id=$2 AND origin=$3 AND state<>'revoked') blocked",args![tenant,project,https["origin"]]).await?;
-            if b(&in_use["blocked"]) { return Err(conflict("disconnect this endpoint from apps and wait for access removal before removing it")); }
-            exec(&mut tx,"UPDATE external_https_endpoints SET deleted=true WHERE id=$1",args![endpoint]).await?;
+            if b(&in_use["blocked"]) { return Err(conflict("disconnect this endpoint from apps and wait for access removal before removing it").coded("in_use")); }
+            exec(&mut tx,"UPDATE external_https_endpoints SET deleted=true,name='deleted-'||id WHERE id=$1",args![endpoint]).await?;
             let mut op = Self::operation(&mut tx,tenant,project,key,&request,endpoint,"remove-external-endpoint").await?;
             Self::complete_operation(&mut tx,&mut op).await?;
             Self::audit(&mut tx,p,"endpoint.remove",endpoint,tenant,json!({"type":"https"})).await?;
@@ -318,7 +318,7 @@ impl Store {
         }
         one(
             &mut tx,
-            "SELECT id FROM external_endpoints WHERE id=$1 AND tenant_id=$2 AND project_id=$3",
+            "SELECT id FROM external_endpoints WHERE id=$1 AND tenant_id=$2 AND project_id=$3 AND NOT deleted",
             args![endpoint, tenant, project],
         )
         .await?;
@@ -326,11 +326,12 @@ impl Store {
         if b(&in_use["blocked"]) {
             return Err(conflict(
                 "disconnect this endpoint from apps and wait for access removal before removing it",
-            ));
+            )
+            .coded("in_use"));
         }
         exec(
             &mut tx,
-            "UPDATE external_endpoints SET deleted=true WHERE id=$1",
+            "UPDATE external_endpoints SET deleted=true,name='deleted-'||id WHERE id=$1",
             args![endpoint],
         )
         .await?;
@@ -428,8 +429,10 @@ impl Store {
             return Err(Error::invalid("CA certificate exceeds 4096 bytes"));
         }
         if !ca.is_empty() {
-            let certs =
-                rustls_pemfile::certs(&mut ca.as_bytes()).collect::<std::io::Result<Vec<_>>>()?;
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            let certs = CertificateDer::pem_slice_iter(ca.as_bytes())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| Error::invalid("invalid CA certificate"))?;
             if certs.is_empty() {
                 return Err(Error::invalid("CA certificate must be PEM"));
             }

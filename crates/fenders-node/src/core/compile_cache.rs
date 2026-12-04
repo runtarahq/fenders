@@ -60,6 +60,24 @@ impl Default for Merge {
     }
 }
 
+/// Grants the unprivileged compiler group read-only DAC access to a cache
+/// directory or entry when the node runs as root.
+fn readable_by_compiler(path: &Path, gid: Option<u32>, dir: bool) -> Result<()> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+    let Some(gid) = gid else {
+        return Ok(());
+    };
+    use std::os::unix::fs::PermissionsExt;
+    std::os::unix::fs::chown(path, None, Some(gid))?;
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(if dir { 0o750 } else { 0o640 }),
+    )?;
+    Ok(())
+}
+
 /// The store of `scope` for this node's compiler, created if missing.
 pub(super) fn store(node: &Node, scope: &str) -> Result<PathBuf> {
     if scope.is_empty() || scope.len() > MAX_SCOPE || scope.chars().any(char::is_control) {
@@ -71,20 +89,26 @@ pub(super) fn store(node: &Node, scope: &str) -> Result<PathBuf> {
         .join(&node.compiler_id)
         .join(digest(scope));
     private_dir(&store)?;
+    readable_by_compiler(&store, Some(node.compiler_uid), true)?;
     // Least recently used scopes are evicted first.
     fs::File::open(&store)?.set_modified(SystemTime::now())?;
     Ok(store)
 }
 
 fn entry(store: &Path, key: &[u8]) -> PathBuf {
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let hex = digest(key);
     store.join(&hex[..2]).join(hex)
 }
 
 /// Stores each whole record in `records` that the store lacks, up to the
 /// first that is malformed or cut short, or until `merge` allows no more.
 /// Returns how many it stored.
-pub(super) fn store_records(store: &Path, records: &Path, merge: &mut Merge) -> Result<usize> {
+pub(super) fn store_records(
+    store: &Path,
+    records: &Path,
+    merge: &mut Merge,
+    compiler_gid: Option<u32>,
+) -> Result<usize> {
     fn length(records: &mut impl Read) -> Option<usize> {
         let mut len = [0u8; 4];
         records.read_exact(&mut len).ok()?;
@@ -114,14 +138,24 @@ pub(super) fn store_records(store: &Path, records: &Path, merge: &mut Merge) -> 
         merge.bytes -= space;
         let dir = path.parent().unwrap();
         private_dir(dir)?;
+        readable_by_compiler(dir, compiler_gid, true)?;
         let staged = dir.join(format!(".{}", uid()));
         let mut out = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&staged)?;
-        out.write_all(&value)?;
-        fs::rename(&staged, &path)?;
+        let published = (|| -> Result<()> {
+            out.write_all(&value)?;
+            drop(out);
+            readable_by_compiler(&staged, compiler_gid, false)?;
+            fs::rename(&staged, &path)?;
+            Ok(())
+        })();
+        if let Err(error) = published {
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
         stored += 1;
     }
     Ok(stored)
@@ -294,7 +328,7 @@ mod tests {
         data.extend(&cut[..cut.len() - 1]);
         fs::write(&records, &data).unwrap();
         assert_eq!(
-            store_records(&store, &records, &mut Merge::default()).unwrap(),
+            store_records(&store, &records, &mut Merge::default(), None).unwrap(),
             2
         );
         assert_eq!(fs::read(entry(&store, &[1; 32])).unwrap(), b"one");
@@ -307,13 +341,13 @@ mod tests {
         let store = dir.path().join("store");
         let records = dir.path().join("records");
         fs::write(&records, record(&[1; 32], b"first")).unwrap();
-        store_records(&store, &records, &mut Merge::default()).unwrap();
+        store_records(&store, &records, &mut Merge::default(), None).unwrap();
         let mut data = record(&[1; 32], b"second");
         data.extend(record(&[0; MAX_KEY + 1], b"long key"));
         data.extend(record(&[4; 32], b"after"));
         fs::write(&records, data).unwrap();
         assert_eq!(
-            store_records(&store, &records, &mut Merge::default()).unwrap(),
+            store_records(&store, &records, &mut Merge::default(), None).unwrap(),
             0
         );
         assert_eq!(fs::read(entry(&store, &[1; 32])).unwrap(), b"first");
@@ -331,14 +365,38 @@ mod tests {
             entries: MERGE_ENTRIES,
             bytes: 3 * 4096,
         };
-        assert_eq!(store_records(&store, &records, &mut merge).unwrap(), 3);
+        assert_eq!(
+            store_records(&store, &records, &mut merge, None).unwrap(),
+            3
+        );
         let mut merge = Merge {
             entries: 2,
             bytes: MERGE_BYTES,
         };
-        assert_eq!(store_records(&store, &records, &mut merge).unwrap(), 2);
+        assert_eq!(
+            store_records(&store, &records, &mut merge, None).unwrap(),
+            2
+        );
         // What is stored already costs nothing.
         assert_eq!(merge.entries, 0);
-        assert_eq!(store_records(&store, &records, &mut merge).unwrap(), 0);
+        assert_eq!(
+            store_records(&store, &records, &mut merge, None).unwrap(),
+            0
+        );
+    }
+    #[test]
+    fn max_length_keys_store_under_name_max_filenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let records = dir.path().join("records");
+        let long_key = [0xab; MAX_KEY];
+        fs::write(&records, record(&long_key, b"compiled-bytes")).unwrap();
+        assert_eq!(
+            store_records(&store, &records, &mut Merge::default(), None).unwrap(),
+            1
+        );
+        let stored_path = entry(&store, &long_key);
+        assert_eq!(stored_path.file_name().unwrap().len(), 64);
+        assert_eq!(fs::read(&stored_path).unwrap(), b"compiled-bytes");
     }
 }

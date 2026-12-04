@@ -9,7 +9,7 @@ use clap::Parser;
 use fenders_node::{agent::Agent, core::Node};
 use fenders_node_protocol::{
     error::{Error, Result},
-    transport::{Client, PeerIdentity, serve_tls_until, server_config},
+    transport::{Client, PeerIdentity, PeerKey, serve_tls_until, server_config},
 };
 use serde_json::Value;
 use std::{
@@ -32,6 +32,10 @@ struct Args {
     /// on one host need different bases.
     #[arg(long, default_value_t = 600_000)]
     run_uid_base: u32,
+    /// Dedicated unprivileged uid/gid for the confined compiler worker.
+    /// Defaults to `run_uid_base - 1`.
+    #[arg(long)]
+    compiler_uid: Option<u32>,
     /// Let runs be given destinations on this host and its link (loopback,
     /// link-local), which the node refuses otherwise. For a node whose runs
     /// are meant to reach services beside it, as a local environment's is.
@@ -228,7 +232,10 @@ fn entry() -> Result<()> {
             unsafe { fenders_node::activation::take_listener(fd, &args.host, args.port) }
         })
         .transpose()?;
-    if !(1..=256).contains(&args.max_instances) || args.cpu_percent < 1 || args.memory_mib < 88 {
+    if !(1..=256).contains(&args.max_instances)
+        || args.cpu_percent < 1
+        || args.memory_mib < fenders_node_protocol::model::MIN_NODE_MEMORY_MIB
+    {
         return Err(Error::invalid("invalid node capacity"));
     }
     // Validate TLS and take exclusive, candidate-bound ownership before Node
@@ -267,21 +274,25 @@ fn entry() -> Result<()> {
         args.max_instances,
     )?
     .with_disk_free_mib(args.disk_free_mib)?
-    .with_run_uids(args.run_uid_base)?
-    .with_memory_mib(args.memory_mib)
-    .with_local_destinations(args.local_destinations)
-    .with_shared_cores(args.share_cores)
-    .with_warm_runs(args.warm_runs)?
-    .with_egress_budget(args.egress_budget)
-    .with_compiler_limits(fenders_node::core::CompilerLimits {
-        memory_mib: args.compiler_memory_mib,
-        cpu_percent: args.compiler_cpu_percent,
-        cpu_seconds: args.compiler_cpu_seconds,
-        wall_seconds: args.compiler_wall_seconds,
-    })?
-    .with_max_upload_mib(args.max_upload_mib)?
-    .with_artifact_cache_mib(args.artifact_cache_mib)?
-    .with_compile_cache_mib(args.compile_cache_mib)?;
+    .with_run_uids(args.run_uid_base)?;
+    if let Some(uid) = args.compiler_uid {
+        node = node.with_compiler_uid(uid)?;
+    }
+    let mut node = node
+        .with_memory_mib(args.memory_mib)
+        .with_local_destinations(args.local_destinations)
+        .with_shared_cores(args.share_cores)
+        .with_warm_runs(args.warm_runs)?
+        .with_egress_budget(args.egress_budget)
+        .with_compiler_limits(fenders_node::core::CompilerLimits {
+            memory_mib: args.compiler_memory_mib,
+            cpu_percent: args.compiler_cpu_percent,
+            cpu_seconds: args.compiler_cpu_seconds,
+            wall_seconds: args.compiler_wall_seconds,
+        })?
+        .with_max_upload_mib(args.max_upload_mib)?
+        .with_artifact_cache_mib(args.artifact_cache_mib)?
+        .with_compile_cache_mib(args.compile_cache_mib)?;
     if let Some(quota) = quota {
         node = node.with_state_quota(quota)?;
     }
@@ -457,14 +468,21 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
+fn maintenance_peer_matches(cert: Option<&str>, key: Option<&str>, pin: &str) -> bool {
+    cert == Some(pin) || key == Some(pin)
+}
+
 async fn rpc(State((agent, pin)): State<(Arc<Agent>, String)>, req: Request) -> Result<Response> {
     let (parts, body) = req.into_parts();
-    if parts
+    let cert = parts
         .extensions
         .get::<PeerIdentity>()
-        .and_then(|p| p.0.as_deref())
-        != Some(pin.as_str())
-    {
+        .and_then(|p| p.0.as_deref());
+    let key = parts
+        .extensions
+        .get::<PeerKey>()
+        .and_then(|p| p.0.as_deref());
+    if !maintenance_peer_matches(cert, key, pin.as_str()) {
         return Err(Error::new(
             StatusCode::FORBIDDEN,
             "control-plane identity required",
@@ -547,6 +565,22 @@ mod quota_args_tests {
         assert_eq!(parsed.state_project_id, Some(123));
         assert_eq!(parsed.state_quota_mib, Some(4096));
         assert_eq!(parsed.state_quota_inodes, Some(100000));
+    }
+
+    #[test]
+    fn maintenance_rpc_accepts_cert_pin_or_spki_key_pin() {
+        assert!(maintenance_peer_matches(Some("cert-pin"), None, "cert-pin"));
+        assert!(maintenance_peer_matches(
+            Some("other-cert"),
+            Some("key-pin"),
+            "key-pin"
+        ));
+        assert!(!maintenance_peer_matches(
+            Some("other-cert"),
+            Some("other-key"),
+            "key-pin"
+        ));
+        assert!(!maintenance_peer_matches(None, None, "key-pin"));
     }
 
     #[test]

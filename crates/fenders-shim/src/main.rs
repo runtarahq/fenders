@@ -59,14 +59,35 @@ fn check(rc: libc::c_int, what: &str) -> Result<()> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Run,
+    Warm,
+    Vmm,
+}
+
+fn parse_cli(args: &[String]) -> std::result::Result<(Mode, bool), ()> {
+    let mut local_destinations = false;
+    let mut mode: Option<Mode> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--local-destinations" => local_destinations = true,
+            "warm" if mode.is_none() => mode = Some(Mode::Warm),
+            "vmm" if mode.is_none() => mode = Some(Mode::Vmm),
+            _ => return Err(()),
+        }
+    }
+    Ok((mode.unwrap_or(Mode::Run), local_destinations))
+}
+
 fn main() {
     unsafe {
         libc::umask(0o077);
     }
     fenders_node::log::init(fenders_node::log::Format::from_env());
-    let code = match std::env::args().nth(1).as_deref() {
-        // Internal: the fresh process that becomes the VMM.
-        Some("vmm") => match vmm() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match parse_cli(&args) {
+        Ok((Mode::Vmm, _)) => match vmm() {
             Ok(()) => unreachable!(),
             Err(error) => {
                 // With output captured, standard error here is the guest's: the
@@ -82,10 +103,20 @@ fn main() {
                 3
             }
         },
-        None => run(),
-        Some("warm") => warm(),
-        Some(_) => {
-            std::eprintln!("usage: fenders-shim [warm] < spec.json");
+        Ok((Mode::Run, local)) => {
+            if local {
+                fenders_node::core::set_local_destinations(true);
+            }
+            run()
+        }
+        Ok((Mode::Warm, local)) => {
+            if local {
+                fenders_node::core::set_local_destinations(true);
+            }
+            warm()
+        }
+        Err(()) => {
+            std::eprintln!("usage: fenders-shim [--local-destinations] [warm] < spec.json");
             2
         }
     };
@@ -567,12 +598,25 @@ fn confine(spec: &Spec) -> Result<()> {
         .map_err(|error| format!("confining the shim: {}", error.message))
 }
 
+fn drop_ids_for(euid: u32, uid: Option<u32>, gid: Option<u32>) -> Result<Option<(u32, u32)>> {
+    if euid == 0 {
+        let (Some(uid), Some(gid)) = (uid, gid) else {
+            return Err("spec: uid and gid are required when started as root".into());
+        };
+        if uid == 0 || gid == 0 {
+            return Err("spec: uid and gid must be non-zero when started as root".into());
+        }
+        return Ok(Some((uid, gid)));
+    }
+    Ok(None)
+}
+
 /// Drops the shim to the run's uid (when started as root) and makes it
-/// non-dumpable: it holds the credential.
+/// non-dumpable: it holds the credential. Fails closed if started as root
+/// without an explicit non-root uid and gid.
 fn unprivileged(machine: &Machine) -> Result<()> {
-    if unsafe { libc::geteuid() } == 0
-        && let (Some(uid), Some(gid)) = (machine.uid, machine.gid)
-    {
+    let euid = unsafe { libc::geteuid() };
+    if let Some((uid, gid)) = drop_ids_for(euid, machine.uid, machine.gid)? {
         drop_to(uid, gid, &[])?;
     }
     undumpable()
@@ -1263,6 +1307,13 @@ async fn supervise(
         ));
     }
     let pid = child.id() as libc::pid_t;
+    // Open the pidfd before starting the reaper thread so the VMM's pid cannot
+    // be reaped and recycled before pidfd_open binds to this process.
+    let vmm = unsafe {
+        use std::os::fd::FromRawFd;
+        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd as RawFd))
+    };
     // The VMM's exit, collected on a blocking thread: waitid needs no SIGCHLD
     // handling and the std child is not tokio's.
     let reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1282,15 +1333,6 @@ async fn supervise(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     let mut interrupt =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-    // The VMM is signalled through a descriptor that names this process of
-    // it and no other: its pid may be given to another process once the
-    // waiter above has reaped it, and a signal by number would then go to
-    // that one.
-    let vmm = unsafe {
-        use std::os::fd::FromRawFd;
-        let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
-        (fd >= 0).then(|| OwnedFd::from_raw_fd(fd as RawFd))
-    };
     let kill = || {
         kill_vmm(vmm.as_ref(), pid, reaped.load(Ordering::SeqCst));
     };
@@ -1504,8 +1546,10 @@ impl Control {
         // Answers come in the order of their commands. One that arrives
         // after its command stopped waiting is that command's, not the next
         // one's: it is read past here, never taken for this command's.
+        let mut sent = false;
         let exchange = async {
             socket.get_mut().write_all(command.as_bytes()).await?;
+            sent = true;
             loop {
                 let mut line = Vec::new();
                 let read = (&mut *socket)
@@ -1516,6 +1560,22 @@ impl Control {
                     return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
                 if line.last() != Some(&b'\n') {
+                    // Drain the rest of the oversized line (bounded in bytes and
+                    // time) so a terminated oversized reply leaves the next
+                    // command framed, while an unterminated flood still fails
+                    // promptly as too long.
+                    let mut discard = Vec::new();
+                    let drained = tokio::time::timeout(
+                        Duration::from_millis(50),
+                        (&mut *socket)
+                            .take(1024 * 1024)
+                            .read_until(b'\n', &mut discard),
+                    )
+                    .await;
+                    if *owed > 0 && matches!(drained, Ok(Ok(_)) if discard.last() == Some(&b'\n')) {
+                        *owed -= 1;
+                        continue;
+                    }
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "the launcher's answer was too long",
@@ -1531,7 +1591,9 @@ impl Control {
             Ok(Ok(line)) => budget::applied(&line),
             Ok(Err(error)) => Err(error.to_string()),
             Err(_) => {
-                *owed += 1;
+                if sent {
+                    *owed += 1;
+                }
                 Err("the launcher did not answer".into())
             }
         }
@@ -1995,5 +2057,73 @@ mod tests {
         assert!(other.try_wait().unwrap().is_none());
         assert!(kill_vmm(None, number, false));
         assert_eq!(other.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[tokio::test]
+    async fn control_drains_oversized_reply_so_next_command_stays_framed() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (shim, launcher) = tokio::net::UnixStream::pair().unwrap();
+        let control = Control {
+            socket: tokio::sync::Mutex::new((tokio::io::BufReader::new(shim), 0)),
+            closing: std::sync::atomic::AtomicBool::new(false),
+        };
+        let server = tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(launcher);
+            let mut cmd = String::new();
+            reader.read_line(&mut cmd).await.unwrap();
+            let oversized = format!("{}\n", "x".repeat(MAX_LAUNCHER_LINE + 64));
+            reader
+                .get_mut()
+                .write_all(oversized.as_bytes())
+                .await
+                .unwrap();
+            cmd.clear();
+            reader.read_line(&mut cmd).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(b"{\"error\":null,\"egress_budget_bytes\":42,\"egress_budget_in_flight\":0,\"egress_budget_measured\":true}\n")
+                .await
+                .unwrap();
+        });
+        assert!(control.command("status\n", false).await.is_err());
+        let ok = control.command("status\n", false).await.unwrap();
+        assert_eq!(ok["egress_budget_bytes"], 42);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn root_requires_nonzero_uid_and_gid() {
+        assert!(drop_ids_for(0, None, None).is_err());
+        assert!(drop_ids_for(0, Some(600_000), None).is_err());
+        assert!(drop_ids_for(0, None, Some(600_000)).is_err());
+        assert!(drop_ids_for(0, Some(0), Some(600_000)).is_err());
+        assert!(drop_ids_for(0, Some(600_000), Some(0)).is_err());
+        assert_eq!(
+            drop_ids_for(0, Some(600_000), Some(600_000)).unwrap(),
+            Some((600_000, 600_000))
+        );
+        assert_eq!(drop_ids_for(1000, None, None).unwrap(), None);
+    }
+
+    #[test]
+    fn cli_parses_local_destinations_and_modes() {
+        let s = |list: &[&str]| list.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_cli(&s(&[])), Ok((Mode::Run, false)));
+        assert_eq!(
+            parse_cli(&s(&["--local-destinations"])),
+            Ok((Mode::Run, true))
+        );
+        assert_eq!(parse_cli(&s(&["warm"])), Ok((Mode::Warm, false)));
+        assert_eq!(
+            parse_cli(&s(&["--local-destinations", "warm"])),
+            Ok((Mode::Warm, true))
+        );
+        assert_eq!(
+            parse_cli(&s(&["warm", "--local-destinations"])),
+            Ok((Mode::Warm, true))
+        );
+        assert_eq!(parse_cli(&s(&["vmm"])), Ok((Mode::Vmm, false)));
+        assert!(parse_cli(&s(&["warm", "vmm"])).is_err());
+        assert!(parse_cli(&s(&["--unknown"])).is_err());
     }
 }

@@ -21,6 +21,10 @@ struct Args {
     port: u16,
     #[arg(long, default_value = "127.0.0.1")]
     host: IpAddr,
+    /// Bind address for internal-only listeners (node peer 9091, run channel
+    /// 9093, edge health 9095, edge forward 9096). Defaults to --host.
+    #[arg(long)]
+    internal_host: Option<IpAddr>,
     #[arg(long)]
     dev_http: bool,
     #[arg(long, default_value_t = 9091)]
@@ -181,6 +185,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .or_else(|| tls.as_ref().map(|tls| tls.ca.clone()))
             .ok_or("--gateway-ca or --ca is required")?;
         store = store.with_edge_gateway(endpoint, &std::fs::read(ca)?)?;
+        if let Some(tls) = &tls {
+            store = store.with_forwarder(crate::forward::Forwarder::new(
+                &tls.ca, &tls.cert, &tls.key,
+            )?);
+        }
     }
     if let Some(path) = args.external_network {
         store = store.with_external_network(
@@ -208,7 +217,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         store.migrate().await?;
         Some(store.bootstrap().await?)
     };
-    let listener = tokio::net::TcpListener::bind((args.host, args.port)).await?;
+    let internal_host = args.internal_host.unwrap_or(args.host);
+    let primary_host = if role == Role::Edge {
+        internal_host
+    } else {
+        args.host
+    };
+    let listener = tokio::net::TcpListener::bind((primary_host, args.port)).await?;
     match &credential {
         Some(credential) => eprintln!(
             "Fenders Rust management API: {}://{}; credential file: {}",
@@ -309,7 +324,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )];
         if serves(Part::NodePeer) {
             listeners.push((
-                tokio::net::TcpListener::bind((args.host, args.internal_port)).await?,
+                tokio::net::TcpListener::bind((internal_host, args.internal_port)).await?,
                 internal,
                 api::internal(store.clone()),
             ));
@@ -327,7 +342,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // Other edges pass this one requests of the apps it owns,
                 // showing the certificates they were registered with.
                 streaming.push((
-                    tokio::net::TcpListener::bind((args.host, args.forward_port)).await?,
+                    tokio::net::TcpListener::bind((internal_host, args.forward_port)).await?,
                     transport::server_config(&tls.cert, &tls.key, Some(&tls.ca))?,
                     crate::forward::router(state.clone()),
                 ));
@@ -335,7 +350,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             if role == Role::Edge || args.run_channel_endpoint.is_some() {
                 // The management configuration: this certificate, no client one.
                 streaming.push((
-                    tokio::net::TcpListener::bind((args.host, args.run_channel_port)).await?,
+                    tokio::net::TcpListener::bind((internal_host, args.run_channel_port)).await?,
                     management,
                     crate::run_channel::router(store.clone()),
                 ));
@@ -434,25 +449,48 @@ impl Part {
 }
 
 fn database_url(path: Option<&std::path::Path>) -> Result<String, &'static str> {
-    use std::io::Read;
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
     let Some(path) = path else {
         return std::env::var("FENDERS_DATABASE_URL")
             .map_err(|_| "set FENDERS_DATABASE_URL or --database-url-file");
     };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| "cannot read database URL credential file")?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| "cannot read database URL credential file")?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err("database URL credential file must be a private owned regular file");
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(8193).read_to_end(&mut bytes))
+    file.take(8193)
+        .read_to_end(&mut bytes)
         .map_err(|_| "cannot read database URL credential file")?;
     if bytes.len() > 8192 {
+        crate::store::zeroize(&mut bytes);
         return Err("database URL credential file exceeds 8192 bytes");
     }
-    let value = std::str::from_utf8(&bytes)
-        .map_err(|_| "database URL credential file is not UTF-8")?
-        .trim();
+    let value = match std::str::from_utf8(&bytes) {
+        Ok(s) => s.trim().to_owned(),
+        Err(_) => {
+            crate::store::zeroize(&mut bytes);
+            return Err("database URL credential file is not UTF-8");
+        }
+    };
+    crate::store::zeroize(&mut bytes);
     if value.is_empty() || value.contains('\0') {
         return Err("database URL credential file is empty or contains NUL");
     }
-    Ok(value.to_owned())
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -461,32 +499,67 @@ mod tests {
 
     #[test]
     fn database_credential_is_bounded_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("database-url");
+        let write_private = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
         assert_eq!(
             database_url(Some(&path)),
             Err("cannot read database URL credential file")
         );
         for input in [&b"\n  "[..], &b"postgresql://secret\0"[..]] {
-            std::fs::write(&path, input).unwrap();
+            write_private(input);
             assert!(database_url(Some(&path)).is_err());
         }
-        std::fs::write(&path, [255]).unwrap();
+        write_private(&[255]);
         assert_eq!(
             database_url(Some(&path)),
             Err("database URL credential file is not UTF-8")
         );
-        std::fs::write(&path, vec![b'x'; 8193]).unwrap();
+        write_private(&vec![b'x'; 8193]);
         assert_eq!(
             database_url(Some(&path)),
             Err("database URL credential file exceeds 8192 bytes")
         );
-        std::fs::write(&path, "postgresql://user:secret@localhost/fenders\n").unwrap();
+        write_private(b"postgresql://user:secret@localhost/fenders\n");
         assert_eq!(
             database_url(Some(&path)).unwrap(),
             "postgresql://user:secret@localhost/fenders"
         );
-        std::fs::write(&path, vec![b'x'; 8192]).unwrap();
+        write_private(&vec![b'x'; 8192]);
         assert_eq!(database_url(Some(&path)).unwrap().len(), 8192);
+        // Group-readable file and symlink must be rejected.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            database_url(Some(&path)),
+            Err("database URL credential file must be a private owned regular file")
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = root.path().join("database-url.link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(
+            database_url(Some(&link)),
+            Err("cannot read database URL credential file")
+        );
+    }
+
+    #[test]
+    fn internal_host_flag_parses_and_defaults_to_host() {
+        let parsed = Args::try_parse_from(["fenders-control-plane", "--host", "0.0.0.0"]).unwrap();
+        assert_eq!(parsed.host, IpAddr::from([0, 0, 0, 0]));
+        assert_eq!(parsed.internal_host, None);
+        let split = Args::try_parse_from([
+            "fenders-control-plane",
+            "--host",
+            "0.0.0.0",
+            "--internal-host",
+            "10.0.0.5",
+        ])
+        .unwrap();
+        assert_eq!(split.host, IpAddr::from([0, 0, 0, 0]));
+        assert_eq!(split.internal_host, Some(IpAddr::from([10, 0, 0, 5])));
     }
 }

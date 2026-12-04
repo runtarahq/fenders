@@ -52,6 +52,10 @@ async fn suspension_is_atomic_and_concurrent_retries_share_the_audit_receipt() {
         .await
         .unwrap();
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let receipts_before: i64 = sqlx::query_scalar("SELECT count(*) FROM operator_request_receipts")
+        .fetch_one(&l.store.pool)
+        .await
+        .unwrap();
     sqlx::raw_sql("CREATE FUNCTION deny_suspend_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.action='operator.suspend' THEN RAISE EXCEPTION 'fixture audit failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER deny_suspend_audit BEFORE INSERT ON audit FOR EACH ROW EXECUTE FUNCTION deny_suspend_audit();").execute(&l.store.pool).await.unwrap();
     assert_eq!(
         workspace_action(&l, &input).await.0,
@@ -67,7 +71,7 @@ async fn suspension_is_atomic_and_concurrent_retries_share_the_audit_receipt() {
         .fetch_one(&l.store.pool)
         .await
         .unwrap();
-    assert_eq!(receipts, 0);
+    assert_eq!(receipts, receipts_before);
     sqlx::query("DROP TRIGGER deny_suspend_audit ON audit")
         .execute(&l.store.pool)
         .await
@@ -426,5 +430,162 @@ async fn a_suspension_takes_its_key_from_the_header_as_every_change_does() {
         .await
         .unwrap();
     assert_eq!(receipts, 2);
+    l.finish().await;
+}
+
+#[tokio::test]
+async fn deleted_workspace_rejects_resume_keys_mutations_usage_and_audit() {
+    let l = Lab::new().await;
+    let allowance = serde_json::from_value::<Allowance>(json!({
+        "cpu_percent": 100,
+        "memory_mib": 512,
+        "storage_bytes": 1048576,
+        "instances": 1,
+        "transfer_bytes": 1048576
+    }))
+    .unwrap();
+    let created = l
+        .store
+        .create_tenant(
+            &l.operator,
+            CreateTenant {
+                name: "doomed".into(),
+                allowance: allowance.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let ws = s(&created["id"]).to_owned();
+    let call_lifecycle = |ws: String, key: String, body: Value| {
+        let store = l.store.clone();
+        let token = l.token.clone();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/v1/workspaces/{ws}/lifecycle"))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .header("Idempotency-Key", key)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = api::router(store).oneshot(req).await.unwrap();
+            let status = resp.status();
+            let val: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 8192).await.unwrap()).unwrap();
+            (status, val)
+        }
+    };
+    let (st, suspended) = call_lifecycle(
+        ws.clone(),
+        "suspend-doomed".into(),
+        json!({"action":"suspend","reason":"retire","expected_revision":1}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{suspended}");
+    assert_eq!(suspended["status"], "suspended");
+    let rev = n(&suspended["revision"]);
+    l.store
+        .delete_workspace(&l.operator, &ws, "delete-doomed")
+        .await
+        .unwrap();
+
+    // Resume must fail with NOT_FOUND, even if given the old or bumped revision.
+    for expected_revision in [rev, rev + 1] {
+        let (status, _) = call_lifecycle(
+            ws.clone(),
+            format!("resume-doomed-{expected_revision}"),
+            json!({"action":"resume","reason":"oops","expected_revision":expected_revision}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // Minting an API key, listing keys, updating allowance / HTTP limits,
+    // creating a project, reading usage / history / audit must all 404.
+    let err = l
+        .store
+        .create_api_key(
+            &l.operator,
+            &ws,
+            serde_json::from_value(
+                json!({"name":"late-key","permissions":["read"],"ttl_seconds":300}),
+            )
+            .unwrap(),
+            "late-key",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        l.store.api_keys(&l.operator, &ws).await.unwrap_err().status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .update_allowance(
+                &l.operator,
+                &ws,
+                UpdateAllowance {
+                    allowance: Some(allowance),
+                    default_app_size: None,
+                    expected_revision: None,
+                },
+            )
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .update_http_limits(
+                &l.operator,
+                &ws,
+                json!({"concurrent_requests": 10, "requests_per_minute": 100}),
+            )
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .create_project(
+                &l.operator,
+                &ws,
+                Named {
+                    name: "late".into()
+                }
+            )
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .usage(&l.operator, &ws, None)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .usage_history(&l.operator, &ws, None, Default::default())
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        l.store
+            .audit_trail(&l.operator, &ws, Default::default())
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::NOT_FOUND
+    );
     l.finish().await;
 }

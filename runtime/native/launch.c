@@ -442,6 +442,7 @@ static long syscall_guest_inner(int cpu,struct kvm_regs *r) {
     case 41:
         if(a!=AF_INET || (b&~(SOCK_CLOEXEC|SOCK_NONBLOCK|0xf)))return -EAFNOSUPPORT;
         if(!(((b&0xf)==SOCK_STREAM && (!c || c==IPPROTO_TCP)) || ((b&0xf)==SOCK_DGRAM && (!c || c==IPPROTO_UDP))))return -EAFNOSUPPORT;
+        if((b&0xf)==SOCK_DGRAM && dns_server.sin_addr.s_addr==INADDR_ANY)return -EACCES;
         if(!network_open_admitted())return -EAGAIN;
         return guest_network_fd(socket(a,b,c),b&0xf);
     case 42: {
@@ -467,7 +468,7 @@ static long syscall_guest_inner(int cpu,struct kvm_regs *r) {
         if(c!=sizeof(struct sockaddr_in))return -EINVAL;
         struct sockaddr_in addr;memcpy(&addr,ptr(b,c),c);int type;socklen_t size=sizeof(type);
         if(getsockopt(host_fd(a),SOL_SOCKET,SO_TYPE,&type,&size))return -errno;
-        if(type!=SOCK_DGRAM || addr.sin_family!=AF_INET || addr.sin_addr.s_addr!=INADDR_ANY || addr.sin_port)return -EACCES;
+        if(type!=SOCK_DGRAM || dns_server.sin_addr.s_addr==INADDR_ANY || addr.sin_family!=AF_INET || addr.sin_addr.s_addr!=INADDR_ANY || addr.sin_port)return -EACCES;
         if(bind(host_fd(a),(void *)&addr,sizeof(addr)))return -errno;
         return network_resolver_only(a);
     }
@@ -606,18 +607,18 @@ int main(int argc,char **argv) {
     // SYSCALL enters this stub at CPL0; return at CPL0 without SYSRET.
     const uint8_t stub[]={0x52,0x66,0xba,0x10,0x05,0xef,0x5a,0x50,0x0f,0x20,0xd8,0x0f,0x22,0xd8,0x58,0xff,0xe1};
     memcpy(mem+0x80000,stub,sizeof(stub));permissions(0x80000,PAGE,1);
-    strcpy((char *)mem+ram-8192,"fenders-http-runtime");
-    strcpy((char *)mem+ram-8128,"/component.cwasm");
+    strcpy((char *)mem+ram-17664,"fenders-http-runtime");
+    strcpy((char *)mem+ram-17600,"/component.cwasm");
     CHECK(getrandom(mem+ram-512,16,0));
-    uint64_t initial_sp=ram-16384,*stack=(void *)(mem+initial_sp);unsigned si=0;
-    stack[si++]=component_path?2:1;stack[si++]=ram-8192;if(component_path)stack[si++]=ram-8128;stack[si++]=0;
+    uint64_t initial_sp=ram-24576,*stack=(void *)(mem+initial_sp);unsigned si=0;
+    stack[si++]=component_path?2:1;stack[si++]=ram-17664;if(component_path)stack[si++]=ram-17600;stack[si++]=0;
     if(argc==4) {
         size_t env_size;uint8_t *env=read_file(argv[3],&env_size);
-        if(!env_size || env_size>4096 || env[env_size-1]){fprintf(DIAGNOSTICS,"invalid environment\n");return 2;}
-        memcpy(mem+ram-8000,env,env_size);free(env);
+        if(!env_size || env_size>16384 || env[env_size-1]){fprintf(DIAGNOSTICS,"invalid environment\n");return 2;}
+        memcpy(mem+ram-17408,env,env_size);free(env);
         for(size_t pos=0;pos<env_size;) {
             if(si>=200){fprintf(DIAGNOSTICS,"too many environment entries\n");return 2;}
-            stack[si++]=ram-8000+pos;pos+=strlen((char *)mem+ram-8000+pos)+1;
+            stack[si++]=ram-17408+pos;pos+=strlen((char *)mem+ram-17408+pos)+1;
         }
     }
     stack[si++]=0;
@@ -630,6 +631,10 @@ int main(int argc,char **argv) {
     set_syscall_msrs(cpu);
     virtual_threads[0]=(struct virtual_thread){.cpu=cpu,.run=run,.tid=1};
     prepare_virtual_threads();
+    // All vCPUs are created and configured: the launcher no longer needs
+    // /dev/kvm or the VM handle while the guest runs.
+    close(vm_handle);vm_handle=-1;
+    close(kvm_handle);kvm_handle=-1;
     lifecycle_start();
     if(network_budget_enabled && control_fd<0){fprintf(DIAGNOSTICS,"egress budget requires control socket\n");return 2;}
     // Set up: from here the launcher only runs its guest.

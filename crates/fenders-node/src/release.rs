@@ -36,6 +36,7 @@ pub struct RuntimeRelease {
     pub runtime_sha256: String,
     pub launcher_sha256: String,
     pub compiler_sha256: String,
+    pub shim_sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,7 +139,7 @@ fn hashed(path: &Path) -> Result<(String, String)> {
     }
     Ok((digest, current))
 }
-const RUNTIME_FILES: [&str; 3] = ["runtime.elf", "launch", "compile"];
+const RUNTIME_FILES: [&str; 4] = ["runtime.elf", "launch", "compile", "fenders-shim"];
 /// The identities of `release`'s runtime files, each read while its bytes still
 /// hash to the digest the release records. A run's own processes compare these
 /// instead of rehashing. `null` when a file changed too recently for its
@@ -150,6 +151,7 @@ pub fn runtime_identity(build: &Path, release: &RuntimeRelease) -> Result<Value>
         &release.runtime_sha256,
         &release.launcher_sha256,
         &release.compiler_sha256,
+        &release.shim_sha256,
     ]) {
         let path = build.join(name);
         let (digest, hashed_as) = hashed(&path)?;
@@ -189,6 +191,7 @@ impl RuntimeRelease {
             runtime_sha256: file_digest(&build.join("runtime.elf"))?,
             launcher_sha256: file_digest(&build.join("launch"))?,
             compiler_sha256: file_digest(&build.join("compile"))?,
+            shim_sha256: file_digest(&build.join("fenders-shim"))?,
         })
     }
 
@@ -203,6 +206,7 @@ impl RuntimeRelease {
             || !sha256(&self.runtime_sha256)
             || !sha256(&self.launcher_sha256)
             || !sha256(&self.compiler_sha256)
+            || !sha256(&self.shim_sha256)
         {
             return Err(Error::invalid(
                 "execution release requires unsupported contracts",
@@ -318,7 +322,7 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     fn build(root: &Path) -> WorkerRelease {
-        for name in ["runtime.elf", "launch", "compile", "agent"] {
+        for name in ["runtime.elf", "launch", "compile", "fenders-shim", "agent"] {
             fs::write(root.join(name), format!("fixture {name}")).unwrap();
         }
         WorkerRelease::capture(root, &root.join("agent")).unwrap()
@@ -357,7 +361,7 @@ mod tests {
     #[test]
     fn every_runtime_component_is_bound_to_the_execution_receipt() {
         let root = tempfile::tempdir().unwrap();
-        for name in ["runtime.elf", "launch", "compile"] {
+        for name in ["runtime.elf", "launch", "compile", "fenders-shim"] {
             let release = build(root.path());
             let config = serde_json::json!({"build":root.path(),"worker_release":release});
             fs::write(root.path().join(name), "changed bytes").unwrap();
@@ -398,6 +402,7 @@ mod tests {
             ("host_confinement", serde_json::json!("other")),
             ("checkpoint_formats", serde_json::json!([1])),
             ("runtime_sha256", serde_json::json!("A".repeat(64))),
+            ("shim_sha256", serde_json::json!("A".repeat(64))),
         ] {
             let mut invalid = config.clone();
             invalid["worker_release"]["runtime"][field] = value;

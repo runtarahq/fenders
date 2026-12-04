@@ -1,4 +1,4 @@
-//! The launcher's fixed guest environment region is 4096 bytes. Validate the
+//! The launcher's fixed guest environment region is 16384 bytes. Validate the
 //! exact encoding before allocating a worker, and use the same bytes at launch.
 use fenders_node_protocol::{
     error::{Error, Result},
@@ -146,7 +146,7 @@ pub fn encode(spec: &Value) -> Result<Vec<u8>> {
     }
     if bytes.len() > fenders_service_trust::MAX_GUEST_ENV_BYTES {
         return Err(Error::invalid(
-            "configuration and network policy exceed the 4096-byte guest environment limit",
+            "configuration and network policy exceed the 16384-byte guest environment limit",
         ));
     }
     Ok(bytes)
@@ -276,10 +276,37 @@ mod tests {
     }
     #[test]
     fn exact_environment_limit_includes_internal_policy_and_terminators() {
-        let mut source = json!({"artifact":"a".repeat(64),"env":{"PADDING":""},"http_allow":(0..20).map(|i|format!("https://{}.h{i}.test:8443", "x".repeat(60))).collect::<Vec<_>>(),"tcp_allow":(1..=32).map(|i|format!("10.50.0.{i}:5432")).collect::<Vec<_>>()});
+        let hex = ca();
+        let origins: Vec<String> = (0..32)
+            .map(|i| {
+                format!(
+                    "https://{}.{}.{}.h{i:02}.test:8443",
+                    "x".repeat(60),
+                    "y".repeat(60),
+                    "z".repeat(60)
+                )
+            })
+            .collect();
+        let mut trust = serde_json::Map::new();
+        let mut trust_len = 0usize;
+        for origin in &origins {
+            let entry = origin.len() + 1 + hex.len() + usize::from(!trust.is_empty());
+            if trust_len + entry > fenders_service_trust::MAX_POLICY_BYTES {
+                break;
+            }
+            trust.insert(origin.clone(), json!(hex));
+            trust_len += entry;
+        }
+        let mut source = json!({
+            "artifact": "a".repeat(64),
+            "env": {"PADDING": ""},
+            "http_allow": origins,
+            "http_trust": trust,
+            "tcp_allow": (1..=32).map(|i| format!("10.50.0.{i}:5432")).collect::<Vec<_>>()
+        });
         let initial = encode(&validate_spec(&source).unwrap()).unwrap();
         let remaining = fenders_service_trust::MAX_GUEST_ENV_BYTES - initial.len();
-        assert!(remaining < 1900);
+        assert!(remaining < 1900, "remaining={remaining}");
         source["env"]["PADDING"] = json!("x".repeat(remaining));
         let spec = validate_spec(&source).unwrap();
         assert_eq!(

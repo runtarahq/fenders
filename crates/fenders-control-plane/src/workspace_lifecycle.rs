@@ -152,7 +152,13 @@ impl Store {
         .await?;
         exec(
             &mut tx,
-            "UPDATE tenants SET deleted_at=now() WHERE id=$1",
+            "UPDATE projects SET deleted=true,name='deleted-'||id,slug='deleted-'||id WHERE tenant_id=$1 AND NOT deleted",
+            args![tenant],
+        )
+        .await?;
+        exec(
+            &mut tx,
+            "UPDATE tenants SET deleted_at=now(),lifecycle_revision=lifecycle_revision+1 WHERE id=$1 AND deleted_at IS NULL",
             args![tenant],
         )
         .await?;
@@ -171,11 +177,12 @@ impl Store {
         Ok(row)
     }
     pub(crate) async fn workspace_active(tx: &mut Tx, tenant: &str) -> Result<bool> {
-        let state: Option<String> =
-            sqlx::query_scalar("SELECT lifecycle_state FROM tenants WHERE id=$1")
-                .bind(tenant)
-                .fetch_optional(&mut **tx)
-                .await?;
+        let state: Option<String> = sqlx::query_scalar(
+            "SELECT lifecycle_state FROM tenants WHERE id=$1 AND deleted_at IS NULL",
+        )
+        .bind(tenant)
+        .fetch_optional(&mut **tx)
+        .await?;
         Ok(state.ok_or_else(Error::missing)? == "active")
     }
     pub(crate) async fn require_workspace_active(tx: &mut Tx, tenant: &str) -> Result<()> {
@@ -219,7 +226,7 @@ impl Store {
         }
         let before = one(
             &mut tx,
-            "SELECT lifecycle_state,lifecycle_revision FROM tenants WHERE id=$1 FOR UPDATE",
+            "SELECT lifecycle_state,lifecycle_revision FROM tenants WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
             args![input.id],
         )
         .await?;

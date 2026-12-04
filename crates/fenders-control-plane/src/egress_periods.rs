@@ -6,9 +6,9 @@ use crate::{
     error::{Error, Result},
     store::Tx,
 };
-use chrono::{Datelike, NaiveDate};
 pub use fenders_node_protocol::egress_periods::validate;
 use fenders_node_protocol::egress_periods::{month, observed, periods};
+use jiff::{civil::Date, tz::Offset};
 use serde_json::Value;
 
 fn invalid() -> Error {
@@ -54,8 +54,7 @@ pub(crate) async fn record(tx: &mut Tx, execution: &Value, value: &Value) -> Res
     if !b(&bounds["valid"]) {
         return Err(invalid());
     }
-    let first =
-        NaiveDate::parse_from_str(s(&bounds["first_period"]), "%Y-%m-%d").map_err(|_| invalid())?;
+    let first = Date::strptime("%Y-%m-%d", s(&bounds["first_period"])).map_err(|_| invalid())?;
     let entries = periods(value)?;
     if entries.keys().any(|date| *date < first)
         || (value["expired_bytes"].as_u64().unwrap() > 0
@@ -88,10 +87,8 @@ pub(crate) async fn record(tx: &mut Tx, execution: &Value, value: &Value) -> Res
     // A consistent snapshot proves zero in its sampling month even if no write
     // has created a native bucket for it. Never backfill unobserved months.
     let mut entries = entries;
-    let date = observed(value)?
-        .date_naive()
-        .with_day(1)
-        .ok_or_else(invalid)?;
+    let observed_date = Offset::UTC.to_datetime(observed(value)?).date();
+    let date = Date::new(observed_date.year(), observed_date.month(), 1).map_err(|_| invalid())?;
     entries.entry(date).or_insert(0);
     for (date, bytes) in entries {
         exec(tx,"INSERT INTO execution_egress_periods(execution_id,tenant_id,project_id,period,bytes,sampled_at) VALUES($1,$2,$3,$4::date,$5::numeric,to_timestamp(($6->>'observed')::double precision)) ON CONFLICT(execution_id,period) DO UPDATE SET bytes=GREATEST(execution_egress_periods.bytes,excluded.bytes),sampled_at=excluded.sampled_at",args![execution["id"],execution["tenant_id"],execution["project_id"],date.to_string(),bytes.to_string(),value]).await?;

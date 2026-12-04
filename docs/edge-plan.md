@@ -265,9 +265,9 @@ Two things this needs that are easy to get wrong:
   database for longer than a session may go untouched: the first pass after
   an outage gives every edge 15 seconds to flush.
 
-Status: `database: {reachable, since}` and `gateway.stale_since` in the
-status route, and a log line when an edge starts and stops serving from
-memory.
+Status: `database: {reachable, unreachable_ms}` and
+`gateway.serving_from_memory` in the status route, and a log line when an edge
+starts and stops serving from memory.
 
 This does not depend on edges: in role `all` it keeps a single control
 plane's running apps serving through a database restart.

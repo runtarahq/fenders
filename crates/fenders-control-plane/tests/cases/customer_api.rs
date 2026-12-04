@@ -3823,3 +3823,383 @@ async fn a_suspended_workspace_is_deleted_and_is_then_no_workspace() {
     assert_eq!(mine["lifecycle_state"], "active");
     l.finish().await;
 }
+
+#[tokio::test]
+async fn pagination_before_cursors_never_leak_foreign_tenant_or_project_rows() {
+    let l = Lab::new().await;
+    let allowance = json!({"cpu_percent":100,"memory_mib":512,"storage_bytes":1048576,"instances":1,"transfer_bytes":1048576});
+    let (_, victim) = call(
+        &l,
+        &l.token,
+        "POST",
+        "/v1/workspaces",
+        json!({"name":"victim","allowance":allowance}),
+        "victim-ws",
+    )
+    .await;
+    let victim_ws = s(&victim["id"]).to_owned();
+    let (_, victim_key) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{victim_ws}/api-keys"),
+        json!({"name":"victim-k","permissions":["read","projects:write","secrets:write","apps:write"],"ttl_seconds":3600}),
+        "victim-k",
+    )
+    .await;
+    let victim_key_id = s(&victim_key["id"]).to_owned();
+    let victim_token = s(&victim_key["token"]).to_owned();
+    let (_, victim_projects) = call(
+        &l,
+        &victim_token,
+        "GET",
+        &format!("/v1/workspaces/{victim_ws}/projects"),
+        json!({}),
+        "",
+    )
+    .await;
+    let victim_project = s(&victim_projects["items"][0]["id"]).to_owned();
+    let (_, victim_secret) = call(
+        &l,
+        &victim_token,
+        "POST",
+        &format!("/v1/workspaces/{victim_ws}/projects/{victim_project}/secrets"),
+        json!({"name":"victim-sec","value":"top-secret"}),
+        "victim-sec",
+    )
+    .await;
+    let victim_secret_id = s(&victim_secret["id"]).to_owned();
+    let victim_artifact = l
+        .store
+        .upload(
+            &l.operator,
+            &victim_ws,
+            &victim_project,
+            b"\0asm\x0d\0\x01\0 victim-cursor",
+        )
+        .await
+        .unwrap();
+    let victim_artifact_id = s(&victim_artifact["id"]).to_owned();
+
+    // Attacker is the earlier workspace `l.tenant`, so victim's rows have LATER
+    // timestamps; an unscoped `before=<victim_id>` would return attacker's rows
+    // while `before=<nonexistent_id>` returns empty items.
+    let (_, attacker_key) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        json!({"name":"attacker-k","permissions":["read","projects:write","secrets:write","apps:write"],"ttl_seconds":3600}),
+        "attacker-k",
+    )
+    .await;
+    let attacker_token = s(&attacker_key["token"]).to_owned();
+    let (_, _) = call(
+        &l,
+        &attacker_token,
+        "POST",
+        &format!("/v1/workspaces/{}/projects/{}/secrets", l.tenant, l.project),
+        json!({"name":"attacker-sec","value":"mine"}),
+        "attacker-sec",
+    )
+    .await;
+    // Also create a second project in attacker's workspace to test cross-project
+    // cursor isolation within the same tenant.
+    let (_, second_proj) = call(
+        &l,
+        &attacker_token,
+        "POST",
+        &format!("/v1/workspaces/{}/projects", l.tenant),
+        json!({"name":"second"}),
+        "second-proj",
+    )
+    .await;
+    let second_proj_id = s(&second_proj["id"]).to_owned();
+    let (_, second_secret) = call(
+        &l,
+        &attacker_token,
+        "POST",
+        &format!(
+            "/v1/workspaces/{}/projects/{second_proj_id}/secrets",
+            l.tenant
+        ),
+        json!({"name":"second-sec","value":"second"}),
+        "second-sec",
+    )
+    .await;
+    let second_secret_id = s(&second_secret["id"]).to_owned();
+    let missing = uid();
+
+    for (auth, endpoint, foreign_id) in [
+        (
+            attacker_token.as_str(),
+            "/v1/workspaces".to_owned(),
+            victim_ws.as_str(),
+        ),
+        (
+            attacker_token.as_str(),
+            format!("/v1/workspaces/{}/projects", l.tenant),
+            victim_project.as_str(),
+        ),
+        (
+            l.token.as_str(),
+            format!("/v1/workspaces/{}/api-keys", l.tenant),
+            victim_key_id.as_str(),
+        ),
+        (
+            attacker_token.as_str(),
+            format!("/v1/workspaces/{}/projects/{}/secrets", l.tenant, l.project),
+            victim_secret_id.as_str(),
+        ),
+        (
+            attacker_token.as_str(),
+            format!("/v1/workspaces/{}/projects/{}/secrets", l.tenant, l.project),
+            second_secret_id.as_str(),
+        ),
+        (
+            attacker_token.as_str(),
+            format!(
+                "/v1/workspaces/{}/projects/{}/artifacts",
+                l.tenant, l.project
+            ),
+            victim_artifact_id.as_str(),
+        ),
+    ] {
+        let (st_foreign, body_foreign) = call(
+            &l,
+            auth,
+            "GET",
+            &format!("{endpoint}?before={foreign_id}"),
+            json!({}),
+            "",
+        )
+        .await;
+        let (st_missing, body_missing) = call(
+            &l,
+            auth,
+            "GET",
+            &format!("{endpoint}?before={missing}"),
+            json!({}),
+            "",
+        )
+        .await;
+        assert_eq!(st_foreign, StatusCode::OK, "{endpoint}");
+        assert_eq!(st_missing, StatusCode::OK, "{endpoint}");
+        assert_eq!(
+            body_foreign, body_missing,
+            "cursor oracle leaked on {endpoint}"
+        );
+        assert_eq!(body_foreign["items"], json!([]), "{endpoint}");
+    }
+    l.finish().await;
+}
+
+#[tokio::test]
+async fn tenant_idempotency_key_cannot_block_operator_api_key_creation() {
+    let l = Lab::new().await;
+    let (_, initial) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        json!({"name":"tenant-writer","permissions":["read","secrets:write"],"ttl_seconds":3600}),
+        "setup-writer",
+    )
+    .await;
+    let tenant_token = s(&initial["token"]).to_owned();
+
+    // Tenant consumes Idempotency-Key "shared-key-1" in its own namespace.
+    let (st, _) = call(
+        &l,
+        &tenant_token,
+        "POST",
+        &format!("/v1/workspaces/{}/projects/{}/secrets", l.tenant, l.project),
+        json!({"name":"squat","value":"tenant-secret-value"}),
+        "shared-key-1",
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Operator using the exact same Idempotency-Key "shared-key-1" to mint an
+    // API key for that workspace must succeed (separate operator receipt table)
+    // and replay cleanly on retry.
+    let body = json!({"name":"op-minted","permissions":["read"],"ttl_seconds":3600});
+    let (st1, first) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        body.clone(),
+        "shared-key-1",
+    )
+    .await;
+    assert_eq!(st1, StatusCode::CREATED, "{first}");
+    assert_eq!(first["replayed"], false);
+    assert!(first["token"].is_string());
+
+    let (st2, replay) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        body,
+        "shared-key-1",
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK, "{replay}");
+    assert_eq!(replay["id"], first["id"]);
+    assert_eq!(replay["replayed"], true);
+    assert!(replay["token"].is_null());
+    l.finish().await;
+}
+
+#[tokio::test]
+async fn api_contract_consistency_edge_dispatch_validation_and_deleted_artifact() {
+    let l = Lab::new().await;
+    let (_, key_row) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        json!({"name":"contract-k","permissions":["read","apps:write","connections:write"],"ttl_seconds":3600}),
+        "contract-k",
+    )
+    .await;
+    let key_id = s(&key_row["id"]).to_owned();
+    let token = s(&key_row["token"]).to_owned();
+
+    // Unknown path outside /v1/workspaces/* returns 404 for tenant keys too;
+    // operator route /v1/nodes stays 403.
+    let (st_unknown, _) = call(&l, &token, "GET", "/v1/does-not-exist", json!({}), "").await;
+    assert_eq!(st_unknown, StatusCode::NOT_FOUND);
+    let (st_op, _) = call(&l, &token, "GET", "/v1/nodes", json!({}), "").await;
+    assert_eq!(st_op, StatusCode::FORBIDDEN);
+
+    // Malformed project_id on create_api_key returns 400.
+    let (st_bad_proj, _) = call(
+        &l,
+        &l.token,
+        "POST",
+        &format!("/v1/workspaces/{}/api-keys", l.tenant),
+        json!({"name":"bad-proj","project_id":"not-32-hex","permissions":["read"],"ttl_seconds":300}),
+        "bad-proj",
+    )
+    .await;
+    assert_eq!(st_bad_proj, StatusCode::BAD_REQUEST);
+
+    // Non-empty body on DELETE api-keys returns 400.
+    let (st_del_body, _) = call(
+        &l,
+        &l.token,
+        "DELETE",
+        &format!("/v1/workspaces/{}/api-keys/{key_id}", l.tenant),
+        json!({"unexpected":true}),
+        "",
+    )
+    .await;
+    assert_eq!(st_del_body, StatusCode::BAD_REQUEST);
+
+    // Malformed cursor on /apps returns 400.
+    let (st_bad_cursor, _) = call(
+        &l,
+        &token,
+        "GET",
+        &format!(
+            "/v1/workspaces/{}/projects/{}/apps?before=not-a-cursor",
+            l.tenant, l.project
+        ),
+        json!({}),
+        "",
+    )
+    .await;
+    assert_eq!(st_bad_cursor, StatusCode::BAD_REQUEST);
+
+    // Explicitly deleted artifact inspection returns 404 (not 410).
+    let uploaded = l
+        .store
+        .upload(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            b"\0asm\x0d\0\x01\0 explicit-delete-test",
+        )
+        .await
+        .unwrap();
+    let art = s(&uploaded["id"]).to_owned();
+    l.store
+        .delete_artifact(&l.operator, &l.tenant, &l.project, &art, "del-art")
+        .await
+        .unwrap();
+    let (st_insp, _) = call(
+        &l,
+        &token,
+        "GET",
+        &format!(
+            "/v1/workspaces/{}/projects/{}/artifacts/{art}/inspection",
+            l.tenant, l.project
+        ),
+        json!({}),
+        "",
+    )
+    .await;
+    assert_eq!(st_insp, StatusCode::NOT_FOUND);
+
+    // edge_dispatch wraps responses with X-Request-Id, Cache-Control, HEAD,
+    // 405+Allow, and 401+WWW-Authenticate.
+    let edge_app = api::edge(l.store.clone());
+    let resp_405 = edge_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_405.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(resp_405.headers().get("allow").unwrap(), "GET, HEAD");
+    assert!(resp_405.headers().contains_key("x-request-id"));
+    assert_eq!(resp_405.headers().get("cache-control").unwrap(), "no-store");
+
+    let resp_401 = edge_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/control-plane/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_401.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp_401.headers().get("www-authenticate").unwrap(),
+        "Bearer"
+    );
+    let body_401: Value =
+        serde_json::from_slice(&to_bytes(resp_401.into_body(), 4096).await.unwrap()).unwrap();
+    assert!(body_401["request_id"].is_string());
+
+    let resp_head = edge_app
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_head.status(), StatusCode::OK);
+    assert!(
+        to_bytes(resp_head.into_body(), 4096)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    l.finish().await;
+}

@@ -887,3 +887,340 @@ async fn idle_apps_go_back_to_an_edge_and_one_restarting_keeps_its_apps() {
     assert_eq!((owned(&first).await, owned(&second).await), (4, 0));
     l.finish().await;
 }
+
+/// A command run (`app_runs`) of a WebSocket-enabled app resolves `launch.owner`
+/// to the edge owning that app, so `v1/run/ws` calls arriving on a non-owning
+/// edge are forwarded to the owning edge where the client socket lives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_run_forwards_websocket_calls_to_owning_edge() {
+    use fenders_control_plane::{forward::Forwarder, pki};
+    use std::collections::BTreeMap;
+    let l = Lab::new().await;
+    let certs = tempfile::tempdir().unwrap();
+    let pins = pki::create(
+        certs.path(),
+        &BTreeMap::from([
+            ("owner".into(), vec!["127.0.0.1".into()]),
+            ("passer".into(), vec!["127.0.0.1".into()]),
+        ]),
+    )
+    .unwrap();
+    let file = |name: &str| certs.path().join(name);
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = port.local_addr().unwrap();
+    let owner_id = s(&l
+        .store
+        .register_edge_keyed(
+            &l.operator,
+            json!({
+                "name": "ws-owner",
+                "cert_sha256": s(&pins["owner"]),
+                "endpoint": format!("https://127.0.0.1:{}", address.port())
+            }),
+            None,
+        )
+        .await
+        .unwrap()["id"])
+    .to_owned();
+    let passer_id = s(&l
+        .store
+        .register_edge_keyed(
+            &l.operator,
+            json!({
+                "name": "ws-passer",
+                "cert_sha256": s(&pins["passer"]),
+                "endpoint": "https://127.0.0.1:1"
+            }),
+            None,
+        )
+        .await
+        .unwrap()["id"])
+    .to_owned();
+    let channel = || RunChannel::new("https://edges.test:9093", "fixture ca".into(), None).unwrap();
+    let owner = Store::from_pool(l.store.pool.clone(), l.root.path())
+        .unwrap()
+        .serving(Serves::Edge)
+        .as_edge(owner_id.clone())
+        .with_forwarder(
+            Forwarder::new(&file("ca.pem"), &file("owner.pem"), &file("owner.key")).unwrap(),
+        )
+        .with_run_channel(channel());
+    let passer = Store::from_pool(l.store.pool.clone(), l.root.path())
+        .unwrap()
+        .serving(Serves::Edge)
+        .as_edge(passer_id)
+        .with_forwarder(
+            Forwarder::new(&file("ca.pem"), &file("passer.pem"), &file("passer.key")).unwrap(),
+        )
+        .with_run_channel(channel());
+    let state = |store: &Store| api::ApiState {
+        store: store.clone(),
+        domain: "apps.test".into(),
+        tls: None,
+    };
+    let config = fenders_control_plane::transport::server_config(
+        &file("owner.pem"),
+        &file("owner.key"),
+        Some(&file("ca.pem")),
+    )
+    .unwrap();
+    let serving = tokio::spawn(fenders_control_plane::stream_listener::serve(
+        port,
+        config,
+        fenders_control_plane::forward::router(state(&owner)),
+        std::future::pending(),
+    ));
+    owner.flush_gateway().await.unwrap();
+    let node = l.node("ws-cmd-worker").await;
+    approve_component(&l, &node, true, true).await;
+    let app = l
+        .store
+        .deploy_app(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            fenders_control_plane::apps::AppSubmission {
+                value: json!({
+                    "name": "ws-cmd-app",
+                    "artifact_id": l.artifact,
+                    "configuration": {"websocket": true},
+                    "triggers": {"manual": true, "http": true}
+                }),
+                key: "create-ws-cmd-app",
+                domain: "apps.test",
+            },
+        )
+        .await
+        .unwrap();
+    let app_id = s(&app["resource_id"]).to_owned();
+    l.store.schedule().await.unwrap();
+    let http_execs = l
+        .store
+        .resources(&l.operator, &l.tenant, &l.project, "executions", None)
+        .await
+        .unwrap();
+    l.report(&node, &http_execs[0], "running", 1).await;
+    l.store.schedule().await.unwrap();
+    // Place an open WebSocket connection on `owner`.
+    let _rx = owner
+        .sockets
+        .open("conn-cmd-1", &app_id, &l.tenant, &l.project)
+        .unwrap();
+    // Add a second worker so the manual command run has a free instance slot
+    // alongside the serving HTTP execution.
+    let cmd_node = l.node("ws-cmd-worker-2").await;
+    // Trigger a manual command run of the app.
+    let run = l
+        .store
+        .run_app(&l.operator, &l.tenant, &l.project, &app_id, "manual-ws-run")
+        .await
+        .unwrap();
+    l.store.schedule().await.unwrap();
+    let exec_id = s(&run["resource_id"]).to_owned();
+    let exec_id: String = sqlx::query_scalar("SELECT execution_id FROM app_runs WHERE id=$1")
+        .bind(&exec_id)
+        .fetch_one(&l.store.pool)
+        .await
+        .unwrap();
+    let generation: i64 = sqlx::query_scalar("SELECT generation FROM executions WHERE id=$1")
+        .bind(&exec_id)
+        .fetch_one(&l.store.pool)
+        .await
+        .unwrap();
+    let bearer = s(&l
+        .store
+        .clone()
+        .with_run_channel(channel())
+        .assignment(s(&cmd_node["id"]), &exec_id, generation)
+        .await
+        .unwrap()["spec"]["channel"]["credential"])
+    .to_owned();
+    // Calling `GET v1/run/ws` on `passer` must forward to `owner` and return `conn-cmd-1`.
+    let resp = run_channel::router(passer)
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/run/{exec_id}/{generation}/v1/run/ws"))
+                .header("Authorization", format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["connections"], json!(["conn-cmd-1"]));
+    serving.abort();
+    l.finish().await;
+}
+
+/// In split mode (`Serves::Control`), idle teardown calls the owning edge's
+/// authenticated mTLS `/_internal/close-gate/{app_id}` RPC: while the edge has
+/// an active in-flight request the teardown is deferred, and once idle the edge
+/// closes its gate and teardown proceeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn split_mode_idle_teardown_closes_owning_edge_gate_via_rpc() {
+    use fenders_control_plane::{forward::Forwarder, pki};
+    use std::collections::BTreeMap;
+    let l = Lab::new().await;
+    let certs = tempfile::tempdir().unwrap();
+    let pins = pki::create(
+        certs.path(),
+        &BTreeMap::from([
+            ("control".into(), vec!["127.0.0.1".into()]),
+            ("edge-1".into(), vec!["127.0.0.1".into()]),
+        ]),
+    )
+    .unwrap();
+    let file = |name: &str| certs.path().join(name);
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = port.local_addr().unwrap();
+    let edge_id = s(&l
+        .store
+        .register_edge_keyed(
+            &l.operator,
+            json!({
+                "name": "rpc-edge-1",
+                "cert_sha256": s(&pins["edge-1"]),
+                "endpoint": format!("https://127.0.0.1:{}", address.port())
+            }),
+            None,
+        )
+        .await
+        .unwrap()["id"])
+    .to_owned();
+    let channel = || RunChannel::new("https://edges.test:9093", "fixture ca".into(), None).unwrap();
+    let control = Store::from_pool(l.store.pool.clone(), l.root.path())
+        .unwrap()
+        .serving(Serves::Control)
+        .with_forwarder(
+            Forwarder::new(&file("ca.pem"), &file("control.pem"), &file("control.key")).unwrap(),
+        );
+    let edge = Store::from_pool(l.store.pool.clone(), l.root.path())
+        .unwrap()
+        .serving(Serves::Edge)
+        .as_edge(edge_id.clone())
+        .with_forwarder(
+            Forwarder::new(&file("ca.pem"), &file("edge-1.pem"), &file("edge-1.key")).unwrap(),
+        )
+        .with_run_channel(channel());
+    let edge_state = api::ApiState {
+        store: edge.clone(),
+        domain: "apps.test".into(),
+        tls: None,
+    };
+    let config = fenders_control_plane::transport::server_config(
+        &file("edge-1.pem"),
+        &file("edge-1.key"),
+        Some(&file("ca.pem")),
+    )
+    .unwrap();
+    let serving = tokio::spawn(fenders_control_plane::stream_listener::serve(
+        port,
+        config,
+        fenders_control_plane::forward::router(edge_state.clone()),
+        std::future::pending(),
+    ));
+    edge.flush_gateway().await.unwrap();
+    let node = l.node("rpc-gate-worker").await;
+    l.validated().await;
+    let deployed = l
+        .store
+        .deploy_app(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            fenders_control_plane::apps::AppSubmission {
+                value: json!({
+                    "name": "web",
+                    "artifact_id": l.artifact,
+                    "configuration": {"keep_warm": false},
+                    "triggers": {"manual": false, "http": true}
+                }),
+                key: "deploy-rpc-web",
+                domain: "apps.test",
+            },
+        )
+        .await
+        .unwrap();
+    let app_id = s(&deployed["resource_id"]).to_owned();
+    let host = fenders_control_plane::app_http::hostname(&app_id, "apps.test").unwrap();
+    control.schedule().await.unwrap();
+    let all = l
+        .store
+        .resources(&l.operator, &l.tenant, &l.project, "executions", None)
+        .await
+        .unwrap();
+    l.report(&node, &all[0], "running", 1).await;
+    control.schedule().await.unwrap();
+    assert_eq!(l.http(&app_id).await["state"], "serving");
+
+    // Verify an unauthenticated call to `/_internal/close-gate/{app_id}` is rejected.
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri(format!("/_internal/close-gate/{app_id}"))
+        .header(fenders_control_plane::forward::GATE_TOKEN, "forged-token")
+        .body(Body::empty())
+        .unwrap();
+    let mut bad_req = bad_req;
+    bad_req
+        .extensions_mut()
+        .insert(fenders_node_protocol::transport::PeerIdentity(Some(
+            s(&pins["control"]).to_owned(),
+        )));
+    let bad_resp = fenders_control_plane::forward::router(edge_state)
+        .oneshot(bad_req)
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Admit an in-flight request on `edge` (not yet flushed to DB).
+    let (_, req_id) = edge.ingress_start(&host, 0).await.unwrap();
+    // Age `last_activity` in DB past 60s so control thinks it might be idle.
+    sqlx::query("UPDATE app_http SET last_activity=now()-interval '120 seconds' WHERE app_id=$1")
+        .bind(&app_id)
+        .execute(&l.store.pool)
+        .await
+        .unwrap();
+    // Control's schedule() asks `edge` to close the gate -> edge says busy (`closed: false`) -> stays serving!
+    control.schedule().await.unwrap();
+    assert_eq!(
+        l.http(&app_id).await["state"],
+        "serving",
+        "in-flight request on owning edge must prevent split-mode idle teardown"
+    );
+
+    // Finish the request and flush so `edge` has nothing in flight or unflushed.
+    edge.ingress_finish(&req_id, Some(10)).await.unwrap();
+    edge.flush_gateway().await.unwrap();
+    sqlx::query("UPDATE app_http SET last_activity=now()-interval '120 seconds' WHERE app_id=$1")
+        .bind(&app_id)
+        .execute(&l.store.pool)
+        .await
+        .unwrap();
+    // Now control asks `edge` -> edge closes its gate (`closed: true`) -> app drains/stops!
+    control.schedule().await.unwrap();
+    assert!(
+        matches!(
+            l.http(&app_id).await["state"].as_str(),
+            Some("stopping" | "idle")
+        ),
+        "idle app must tear down after owning edge closes gate: {}",
+        l.http(&app_id).await
+    );
+    assert!(
+        matches!(
+            edge.gateway.gates.look(&host),
+            fenders_control_plane::gate::Look::Closed
+        ),
+        "owning edge gate must be closed after RPC"
+    );
+
+    serving.abort();
+    l.finish().await;
+}

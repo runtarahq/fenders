@@ -385,11 +385,12 @@ async fn a_launch_under_the_outbound_byte_limit_is_granted_bytes_over_its_run_ch
     let path = format!("/run/{id}/{generation}/v1/run/egress");
     let bearer = credential(&e).await;
     let grant = |revision: i64, request: &str, bytes: i64| {
-        ask(
-            path.clone(),
-            bearer.clone(),
-            json!({"expected_revision":revision,"request_id":request,"bytes":bytes}),
-        )
+        let body = if bytes > 0 {
+            json!({"expected_revision":revision,"request_id":request,"bytes":bytes,"sent":0})
+        } else {
+            json!({"expected_revision":revision,"request_id":request,"bytes":bytes})
+        };
+        ask(path.clone(), bearer.clone(), body)
     };
 
     // Bytes are granted and held; the same ask again changes nothing.
@@ -431,6 +432,10 @@ async fn a_launch_under_the_outbound_byte_limit_is_granted_bytes_over_its_run_ch
         json!({"expected_revision":3,"request_id":"x","bytes":0,"boot_id":"test-boot"}),
         json!({"expected_revision":3,"request_id":"x"}),
         json!({"expected_revision":3,"request_id":"x","bytes":-1}),
+        // Requesting additional bytes without `sent` must be refused so the
+        // unsent-bytes cap cannot be bypassed.
+        json!({"expected_revision":3,"request_id":"x","bytes":1}),
+        json!({"expected_revision":3,"request_id":"x","bytes":1,"sent":null}),
     ] {
         assert_eq!(
             ask(path.clone(), bearer.clone(), body.clone()).await.0,
@@ -446,7 +451,7 @@ async fn a_launch_under_the_outbound_byte_limit_is_granted_bytes_over_its_run_ch
             n(&other["generation"])
         ),
         credential(&other).await,
-        json!({"expected_revision":0,"request_id":"other-1","bytes":1}),
+        json!({"expected_revision":0,"request_id":"other-1","bytes":1,"sent":0}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -515,7 +520,7 @@ async fn a_launch_under_the_outbound_byte_limit_is_granted_bytes_over_its_run_ch
     // and its credential is granted nothing more.
     l.store.heartbeat(node, json!({"boot_id":"test-boot","confinement":HOST_CONFINEMENT,"egress_budget_contract":CONTRACT,"launcher_digest":LAUNCHER,"reports":[
         {"id":id,"generation":generation,"sequence":9,"state":"exited","exit_code":0,"cpu_usec":0,"memory_bytes":0,
-         "egress":{"contract":"socket-payload-v1","boot_id":"test-boot","bytes":1234,"in_flight":0,"complete":true,"observed":chrono::Utc::now().timestamp_micros() as f64/1e6},
+         "egress":{"contract":"socket-payload-v1","boot_id":"test-boot","bytes":1234,"in_flight":0,"complete":true,"observed":jiff::Timestamp::now().as_microsecond() as f64/1e6},
          "egress_authority":{"contract":CONTRACT,"boot_id":"test-boot","launcher_digest":LAUNCHER}}]})).await.unwrap();
     assert_eq!(held().await, (1234, 0));
     assert_eq!(grant(8, "shim-7", 1).await.0, StatusCode::CONFLICT);
@@ -617,6 +622,11 @@ async fn an_outbound_grant_is_renewed_from_memory_and_across_a_restart() {
     let ask = |store: &Store, revision: i64, request: String, bytes: i64| {
         let router = run_channel::router(store.clone());
         let (path, bearer) = (path.clone(), bearer.clone());
+        let payload = if bytes > 0 {
+            json!({"expected_revision":revision,"request_id":request,"bytes":bytes,"sent":0})
+        } else {
+            json!({"expected_revision":revision,"request_id":request,"bytes":bytes})
+        };
         async move {
             let response = router
                 .oneshot(
@@ -624,10 +634,7 @@ async fn an_outbound_grant_is_renewed_from_memory_and_across_a_restart() {
                         .method("POST")
                         .uri(path)
                         .header("Authorization", format!("Bearer {bearer}"))
-                        .body(Body::from(
-                            json!({"expected_revision":revision,"request_id":request,"bytes":bytes})
-                                .to_string(),
-                        ))
+                        .body(Body::from(payload.to_string()))
                         .unwrap(),
                 )
                 .await
@@ -719,5 +726,89 @@ async fn an_outbound_grant_is_renewed_from_memory_and_across_a_restart() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
+    l.finish().await;
+}
+
+/// A mutating transaction must advance the gate/launch epoch *after* PostgreSQL
+/// commits (and never on rollback). Otherwise a concurrent read while the
+/// mutation is uncommitted would see pre-commit state and cache it under the
+/// post-mutation epoch, poisoning the cache after commit.
+#[tokio::test]
+async fn gate_epoch_advances_after_commit_preventing_stale_cache_poisoning() {
+    let l = Lab::new().await;
+    let store = l.store.clone().with_run_channel(
+        RunChannel::new("https://run.apps.test:9093", "fixture ca".into(), None).unwrap(),
+    );
+    let node = l.node("epoch-worker").await;
+    let op = l
+        .create("epoch-run", json!({"artifact_id": l.artifact}))
+        .await;
+    store.schedule().await.unwrap();
+    let e = l.run(&op).await;
+    let bearer = s(&store
+        .assignment(s(&node["id"]), s(&e["id"]), n(&e["generation"]))
+        .await
+        .unwrap()["spec"]["channel"]["credential"])
+    .to_owned();
+    let path = format!("/run/{}/{}/v1/run/output", s(&e["id"]), n(&e["generation"]));
+    let batch = json!({
+        "format_version": 1,
+        "capture_id": uid(),
+        "first_sequence": 1,
+        "last_sequence": 0,
+        "closed": false,
+        "interrupted": false,
+        "redaction": fenders_control_plane::model::LOG_REDACTION,
+        "redacted_env": [],
+        "records": []
+    });
+    let send = |store: Store| {
+        let path = path.clone();
+        let bearer = bearer.clone();
+        let batch = batch.clone();
+        async move {
+            run_channel::router(store)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("Authorization", format!("Bearer {bearer}"))
+                        .body(Body::from(batch.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+
+    // Rolled-back mutating transaction does not advance the epoch.
+    let epoch0 = store.gateway.gates.epoch();
+    let tx_rb = store.transaction(true, false).await.unwrap();
+    assert_eq!(store.gateway.gates.epoch(), epoch0);
+    tx_rb.rollback().await.unwrap();
+    assert_eq!(store.gateway.gates.epoch(), epoch0);
+
+    // Open a mutating transaction that disables the node, but do NOT commit yet.
+    let mut tx = store.transaction(true, false).await.unwrap();
+    sqlx::query("UPDATE nodes SET disabled=true WHERE id=$1")
+        .bind(s(&node["id"]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.gateway.gates.epoch(),
+        epoch0,
+        "epoch must not advance before commit"
+    );
+    // A concurrent read while `tx` is uncommitted sees the pre-commit enabled
+    // node and populates the launch cache under `epoch0`.
+    assert_eq!(send(store.clone()).await, StatusCode::OK);
+    // Commit advances the epoch *after* PostgreSQL commits.
+    tx.commit().await.unwrap();
+    assert_eq!(store.gateway.gates.epoch(), epoch0 + 1);
+    // The cached pre-commit launch must be invalidated immediately so the
+    // disabled node is rejected on the very next call.
+    assert_eq!(send(store.clone()).await, StatusCode::FORBIDDEN);
     l.finish().await;
 }

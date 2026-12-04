@@ -70,9 +70,12 @@ fn warm_fits(
 #[derive(Default)]
 pub(crate) struct WarmPool {
     shims: HashMap<String, Vec<Warm>>,
-    /// The uids and cgroups of warm shims still starting.
-    reserved: Vec<(u32, String)>,
+    /// The uids, cgroups and memory reservations of warm shims still starting.
+    reserved: Vec<(u32, String, i64)>,
     next: u64,
+    /// Incremented on every discard so shims mid-spawn during a discard are
+    /// dropped instead of surviving into the pool with stale secrets/grants.
+    epoch: u64,
 }
 
 impl WarmPool {
@@ -80,11 +83,22 @@ impl WarmPool {
         self.shims.values().map(Vec::len).sum::<usize>() + self.reserved.len()
     }
     fn memory_mib(&self) -> i64 {
-        self.shims
+        let ready: i64 = self
+            .shims
             .values()
             .flatten()
             .map(|warm| warm.memory_mib)
-            .sum()
+            .sum();
+        let starting: i64 = self.reserved.iter().map(|(_, _, mem)| *mem).sum();
+        ready + starting
+    }
+    /// Whether a warm shim started at `started_epoch` may still enter the pool.
+    fn accept_spawned(&self, started_epoch: u64) -> bool {
+        self.epoch == started_epoch
+    }
+    fn discard_all(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.shims.clear();
     }
     /// Drops the warm shim that has waited longest; false when none waits.
     /// Dropped, its standard input closes and it ends itself.
@@ -115,7 +129,9 @@ impl WarmPool {
         true
     }
     fn holds_uid(&self, uid: u32) -> bool {
-        self.reserved.iter().any(|(reserved, _)| *reserved == uid)
+        self.reserved
+            .iter()
+            .any(|(reserved, _, _)| *reserved == uid)
             || self.shims.values().flatten().any(|warm| warm.uid == uid)
     }
 }
@@ -232,19 +248,23 @@ fn is_run_id(name: &str) -> bool {
 }
 
 /// Host memory counted for a run beyond its VM's: its shim and launcher.
-const RUN_OVERHEAD_MIB: i64 = 24;
+/// Matches `fenders_node_protocol::model::WORKER_OVERHEAD_MIB` so cgroup
+/// `memory.max` never exceeds reserved admission capacity.
+const RUN_OVERHEAD_MIB: i64 = fenders_node_protocol::model::WORKER_OVERHEAD_MIB;
 
-/// The CPU time a run's shim may use in each 100 ms beyond its VM's share.
-const SHIM_CPU_USEC: u64 = 50_000;
+/// Extra CPU time (per 100 ms period) for the run's shim beyond its VM's share,
+/// proportionally bounded to avoid unbounded CPU overcommit across many small runs.
+fn shim_cpu_usec(cpu_percent: i64) -> u64 {
+    ((cpu_percent.max(1) as u64) * 250).clamp(5_000, 25_000)
+}
 /// The limits on a run's cgroup, which holds its shim and its VM.
 fn run_limits(host_memory_mib: i64, cpu_percent: i64) -> [(&'static str, String); 5] {
     // The run as a whole: the VM's memory and the shim's own.
-    let host = host_memory_mib.max(32) as u64 + 64;
+    let host = host_memory_mib.max(32) as u64 + RUN_OVERHEAD_MIB as u64;
     // Its CPU likewise: the VM's share, which the shim sets on the VM's
-    // leaf, and half a CPU for the shim's own work (the run's output, its
-    // requests, its calls). Without it the shim's threads ran unthrottled,
-    // on a uid the guest's work drives.
-    let cpu = (cpu_percent.max(1) as u64) * 1000 + SHIM_CPU_USEC;
+    // leaf, plus a proportionally bounded headroom for the shim's own work
+    // (the run's output, its requests, its calls).
+    let cpu = (cpu_percent.max(1) as u64) * 1000 + shim_cpu_usec(cpu_percent);
     [
         ("memory.max", (host * 1024 * 1024).to_string()),
         ("memory.swap.max", "0".into()),
@@ -254,6 +274,15 @@ fn run_limits(host_memory_mib: i64, cpu_percent: i64) -> [(&'static str, String)
         ("cpu.max", format!("{cpu} 100000")),
         ("pids.max", "64".into()),
     ]
+}
+
+/// Wipes a secret-bearing buffer with volatile writes so the compiler cannot
+/// elide the clear before deallocation.
+fn zeroize(bytes: &mut [u8]) {
+    for byte in bytes {
+        unsafe { std::ptr::write_volatile(byte, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// The SHA-256 of the compiled component in artifact directory `artifact`,
@@ -316,7 +345,8 @@ fn link_address(id: &str) -> std::io::Result<SocketAddr> {
 }
 
 /// Whether the process listening at the other end of `stream` is in run
-/// cgroup `cgroup` (or its `shim` or `vm` leaf): the run's own shim.
+/// cgroup `cgroup` (or its `shim` leaf): the run's own shim, never the guest's
+/// `vm` leaf.
 ///
 /// An abstract socket name has no owner: any process in the node's network
 /// namespace may bind one. Only the node puts a process in a run's cgroup,
@@ -324,7 +354,7 @@ fn link_address(id: &str) -> std::io::Result<SocketAddr> {
 fn peer_in_cgroup(stream: &UnixStream, cgroup: &Path) -> bool {
     peer_pid(stream).is_some_and(|pid| {
         let pid = pid.to_string();
-        [cgroup.to_path_buf(), cgroup.join("shim"), cgroup.join("vm")]
+        [cgroup.to_path_buf(), cgroup.join("shim")]
             .iter()
             .filter_map(|group| fs::read_to_string(group.join("cgroup.procs")).ok())
             .any(|procs| procs.lines().any(|line| line == pid))
@@ -635,8 +665,9 @@ impl Node {
             });
             let mut line = serde_json::to_vec(&claim).map_err(|_| Error::internal())?;
             line.push(b'\n');
-            warm.stdin.write_all(&line)?;
-            line.fill(0);
+            let wrote = warm.stdin.write_all(&line);
+            zeroize(&mut line);
+            wrote?;
             Ok(())
         })();
         if let Err(error) = claimed {
@@ -654,7 +685,8 @@ impl Node {
     /// node's total). A shim that fails to start is not retried here.
     fn fill_warm(&self, pool: &str, guest: &Value, artifact: &Path) {
         loop {
-            let (name, uid) = {
+            let needed_memory = n(&guest["host_memory_mib"]) + RUN_OVERHEAD_MIB;
+            let (name, uid, started_epoch) = {
                 let Ok(table) = lock(&self.runs) else { return };
                 let Ok(uid) = self.free_uid(&table) else {
                     return;
@@ -673,7 +705,7 @@ impl Node {
                 if !warm_fits(
                     (runs, run_memory),
                     (warm.len(), warm.memory_mib()),
-                    n(&guest["host_memory_mib"]) + RUN_OVERHEAD_MIB,
+                    needed_memory,
                     (self.max_instances, self.memory_mib),
                 ) {
                     return;
@@ -681,38 +713,50 @@ impl Node {
                 warm.next += 1;
                 // Named for this agent: a previous one's may still be leaving.
                 let name = format!("{WARM_PREFIX}{}-{}", std::process::id(), warm.next);
-                warm.reserved.push((uid, name.clone()));
-                (name, uid)
+                warm.reserved.push((uid, name.clone(), needed_memory));
+                (name, uid, warm.epoch)
             };
             let mut spec = serde_json::Map::new();
             spec.insert("protocol".into(), json!(1));
             spec.insert("warm".into(), json!(true));
-            self.machine(&mut spec, uid, guest, artifact);
-            let started = serde_json::to_vec(&Value::Object(spec))
-                .map_err(|_| Error::internal())
+            let started = self
+                .machine(&mut spec, uid, guest, artifact)
+                .and_then(|()| {
+                    serde_json::to_vec(&Value::Object(spec)).map_err(|_| Error::internal())
+                })
                 .and_then(|mut line| {
                     line.push(b'\n');
                     let serving = Arc::new(Mutex::new(None));
                     let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    self.spawn_shim(
-                        &name,
-                        guest,
-                        &["warm"],
-                        &line,
-                        ShimPipe {
-                            serving: serving.clone(),
-                            signalled: signalled.clone(),
-                        },
-                        true,
-                    )
-                    .map(|stdin| (stdin, serving, signalled))
+                    let out = self
+                        .spawn_shim(
+                            &name,
+                            guest,
+                            &["warm"],
+                            &line,
+                            ShimPipe {
+                                serving: serving.clone(),
+                                signalled: signalled.clone(),
+                            },
+                            true,
+                        )
+                        .map(|stdin| (stdin, serving, signalled));
+                    zeroize(&mut line);
+                    out
                 });
             let Ok(mut warm) = lock(&self.warm) else {
                 return;
             };
-            warm.reserved.retain(|(reserved, _)| *reserved != uid);
+            warm.reserved.retain(|(reserved, _, _)| *reserved != uid);
             match started {
                 Ok((Some(stdin), serving, signalled)) => {
+                    if !warm.accept_spawned(started_epoch) {
+                        // A discard happened while this shim was starting: drop
+                        // stdin so the warm shim exits rather than surviving
+                        // with stale secrets or revoked connections.
+                        drop(stdin);
+                        return;
+                    }
                     warm.shims.entry(pool.to_owned()).or_default().push(Warm {
                         name,
                         uid,
@@ -721,7 +765,7 @@ impl Node {
                         serving,
                         signalled,
                         since: Instant::now(),
-                        memory_mib: n(&guest["host_memory_mib"]) + RUN_OVERHEAD_MIB,
+                        memory_mib: needed_memory,
                     })
                 }
                 Ok((None, _, _)) => return,
@@ -754,7 +798,7 @@ impl Node {
                 .values()
                 .flatten()
                 .map(|shim| shim.name.clone())
-                .chain(warm.reserved.iter().map(|(_, name)| name.clone()))
+                .chain(warm.reserved.iter().map(|(_, name, _)| name.clone()))
                 .collect()
         };
         for entry in fs::read_dir(&self.cgroup_root)? {
@@ -899,7 +943,7 @@ impl Node {
     /// have been taken back) and when a run needs their room.
     pub fn discard_warm(&self) {
         if let Ok(mut warm) = lock(&self.warm) {
-            warm.shims.clear();
+            warm.discard_all();
         }
     }
 
@@ -926,17 +970,28 @@ impl Node {
             "launcher".into(),
             json!({"id": id, "key": key, "uid": unsafe { libc::geteuid() }}),
         );
-        self.machine(&mut spec, uid, guest, artifact);
-        let spec = serde_json::to_vec(&Value::Object(spec)).map_err(|_| Error::internal())?;
+        if let Err(error) = self.machine(&mut spec, uid, guest, artifact) {
+            lock(&self.runs)?.remove(id);
+            return Err(error);
+        }
+        let mut spec = match serde_json::to_vec(&Value::Object(spec)) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                lock(&self.runs)?.remove(id);
+                return Err(Error::internal());
+            }
+        };
         let serving = Arc::new(Mutex::new(Some(id.to_owned())));
-        if let Err(error) = self.spawn_shim(
+        let spawned = self.spawn_shim(
             id,
             guest,
             &[],
             &spec,
             ShimPipe { serving, signalled },
             false,
-        ) {
+        );
+        zeroize(&mut spec);
+        if let Err(error) = spawned {
             lock(&self.runs)?.remove(id);
             return Err(error);
         }
@@ -951,15 +1006,18 @@ impl Node {
         uid: u32,
         guest: &Value,
         artifact: &Path,
-    ) {
+    ) -> Result<()> {
         // The digest recorded when the component was compiled: the shim
         // checks what it opens against it, so that what the guest loads as
         // native code is what the compiler wrote, not only what the cache's
-        // file permissions kept.
-        let mut component = json!({"component": artifact.join("component.cwasm")});
-        if let Some(digest) = compiled_digest(artifact) {
-            component["component_sha256"] = json!(digest);
-        }
+        // file permissions kept. Fail closed if the recorded digest is absent
+        // or malformed.
+        let digest = compiled_digest(artifact)
+            .ok_or_else(|| Error::invalid("compiled component digest missing"))?;
+        let component = json!({
+            "component": artifact.join("component.cwasm"),
+            "component_sha256": digest,
+        });
         spec.insert("artifact".into(), component);
         spec.insert("runtime".into(), json!({"dir": self.build}));
         spec.insert("uid".into(), json!(uid));
@@ -971,6 +1029,7 @@ impl Node {
             spec.insert("share_core".into(), json!(true));
         }
         spec.insert("guest".into(), guest.clone());
+        Ok(())
     }
 
     /// Starts a shim in cgroup `name` with `args`, writing `input` to its
@@ -1017,6 +1076,9 @@ impl Node {
                 std::ffi::CString::new(cgroup.join("cgroup.procs").as_os_str().as_encoded_bytes())
                     .map_err(|_| Error::internal())?;
             let mut command = Command::new(self.build.join("fenders-shim"));
+            if local_destinations() {
+                command.arg("--local-destinations");
+            }
             command
                 .args(args)
                 .env_clear()
@@ -1350,7 +1412,12 @@ mod tests {
         assert_ne!(warm_key(a, &guest), warm_key(b, &guest));
         // A warm shim still starting holds its uid already.
         let mut pool = WarmPool::default();
-        pool.reserved.push((600_007, "warm-1-1".into()));
+        pool.reserved.push((600_007, "warm-1-1".into(), 88));
+        assert_eq!(pool.memory_mib(), 88);
+        let started = pool.epoch;
+        assert!(pool.accept_spawned(started));
+        pool.discard_all();
+        assert!(!pool.accept_spawned(started));
         assert!(pool.holds_uid(600_007));
         assert!(!pool.holds_uid(600_008));
         assert_eq!(pool.len(), 1);
@@ -1462,15 +1529,25 @@ mod tests {
     #[test]
     fn a_runs_cgroup_limits_its_shim_as_well_as_its_vm() {
         let limits: std::collections::HashMap<_, _> = run_limits(256, 100).into_iter().collect();
-        // The VM's whole CPU and half a CPU for the shim, of a 100 ms period:
-        // never without a limit, which is what "max" would be.
-        assert_eq!(limits["cpu.max"], "150000 100000");
-        assert_eq!(limits["memory.max"], ((256 + 64) * 1024 * 1024).to_string());
+        // The VM's whole CPU plus proportionally bounded headroom for the shim,
+        // of a 100 ms period: never without a limit, which is what "max" would be.
+        assert_eq!(limits["cpu.max"], "125000 100000");
+        assert_eq!(
+            limits["memory.max"],
+            ((256 + RUN_OVERHEAD_MIB) * 1024 * 1024).to_string()
+        );
         assert_eq!(limits["memory.swap.max"], "0");
         assert_eq!(limits["memory.oom.group"], "1");
         assert_eq!(limits["pids.max"], "64");
+        // Small runs get proportionally smaller shim CPU headroom (5–6.25%).
+        assert_eq!(run_limits(64, 25)[3].1, "31250 100000");
         // The least a run is given still has both.
-        assert_eq!(run_limits(0, 0)[3].1, "51000 100000");
+        assert_eq!(run_limits(0, 0)[3].1, "6000 100000");
+        // Admission overhead and cgroup memory ceiling stay reconciled.
+        assert_eq!(
+            RUN_OVERHEAD_MIB,
+            fenders_node_protocol::model::WORKER_OVERHEAD_MIB
+        );
     }
 
     #[test]
@@ -1568,7 +1645,12 @@ mod tests {
         // It is in no cgroup of the run's: what a local process squatting
         // the name looks like to the node. Its answer is not the run's.
         assert!(ask(cgroup.path(), &id, "status").unwrap().is_none());
-        // The same answer from a member of the run's cgroup is.
+        // A process in the guest's `vm` leaf must not impersonate the shim.
+        std::fs::create_dir(cgroup.path().join("vm")).unwrap();
+        std::fs::write(cgroup.path().join("vm/cgroup.procs"), format!("{holder}\n")).unwrap();
+        assert!(ask(cgroup.path(), &id, "status").unwrap().is_none());
+        std::fs::write(cgroup.path().join("vm/cgroup.procs"), "").unwrap();
+        // The same answer from a member of the run's shim cgroup is.
         members(&format!("1\n{holder}\n"));
         let status = ask(cgroup.path(), &id, "status").unwrap().unwrap();
         assert_eq!(status["state"], "exited");

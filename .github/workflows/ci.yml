@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup show
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --version 0.23.0 --locked
       # Every lockfile that is built from: the workspace's and the guest
       # runtime's. .cargo/audit.toml lists what is
       # known and cannot be acted on.

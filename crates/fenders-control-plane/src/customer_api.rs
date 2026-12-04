@@ -400,7 +400,16 @@ impl Store {
         let (before, limit) = page.bounds(1000)?;
         let mut tx = self.transaction(false, false).await?;
         Self::live_principal(&mut tx, p).await?;
-        let rows: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',r.name,'project_id',r.project_id,'permissions',r.api_permissions,'label',r.label,'prefix',r.prefix,'created_by',r.created_by,'expires',r.expires,'revoked',r.revoked,'created',r.created,'last_used',r.last_used) FROM credentials r WHERE r.tenant_id=$1 AND r.api_permissions IS NOT NULL AND ($2::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM credentials c WHERE c.id=$2)) ORDER BY r.created DESC,r.id DESC LIMIT $3")
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND deleted_at IS NULL)",
+        )
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(Error::missing());
+        }
+        let rows: Vec<Value> = sqlx::query_scalar("SELECT jsonb_build_object('id',r.id,'name',r.name,'project_id',r.project_id,'permissions',r.api_permissions,'label',r.label,'prefix',r.prefix,'created_by',r.created_by,'expires',r.expires,'revoked',r.revoked,'created',r.created,'last_used',r.last_used) FROM credentials r WHERE r.tenant_id=$1 AND r.api_permissions IS NOT NULL AND ($2::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM credentials c WHERE c.id=$2 AND c.tenant_id=$1 AND c.api_permissions IS NOT NULL)) ORDER BY r.created DESC,r.id DESC LIMIT $3")
             .bind(tenant).bind(before).bind(limit + 1).fetch_all(&mut *tx).await?;
         Ok(crate::store::ListPage::page(rows, limit))
     }
@@ -434,14 +443,24 @@ impl Store {
         }
         let mut tx = self.transaction(true, false).await?;
         Self::live_principal(&mut tx, p).await?;
+        let active_workspace: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM tenants WHERE id=$1 AND deleted_at IS NULL FOR SHARE",
+        )
+        .bind(tenant)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if active_workspace.is_none() {
+            return Err(Error::missing());
+        }
         if let Some(project) = &value.project_id {
+            identity(project).map_err(|_| Error::invalid("invalid project id"))?;
             Self::project(&mut tx, p, tenant, project, false).await?;
         }
-        let request = json!({"kind":"api-key.create","value":value});
+        let request = json!({"kind":"api-key.create","tenant":tenant,"value":value});
         // The token is not kept, so a retry cannot be given it. It is told
         // so: the key it asked for exists and nobody holds it, to be revoked
         // by its id and issued again.
-        if let Some(mut row) = receipt(&mut tx, tenant, key, &request).await? {
+        if let Some(mut row) = operator_receipt(&mut tx, &p.id, key, &request).await? {
             row["token"] = Value::Null;
             row["replayed"] = json!(true);
             return Ok(row);
@@ -459,7 +478,7 @@ impl Store {
         let role = crate::model::Role::Key.as_str();
         let row: Value = sqlx::query_scalar("INSERT INTO credentials(id,token_hash,tenant_id,project_id,name,role,expires,api_permissions,created_by,prefix,label) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7::double precision),$8,$9,$10,$11) RETURNING jsonb_build_object('id',id,'name',name,'project_id',project_id,'permissions',api_permissions,'prefix',prefix,'expires',expires,'created',created,'created_by',created_by,'label',label)")
             .bind(&id).bind(digest(&secret)).bind(tenant).bind(&value.project_id).bind(&value.name).bind(role).bind(value.ttl_seconds as f64).bind(json!(value.permissions)).bind(&p.id).bind(prefix).bind(&value.label).fetch_one(&mut *tx).await?;
-        save_receipt(&mut tx, tenant, key, &request, &row).await?;
+        save_operator_receipt(&mut tx, &p.id, key, Some(tenant), &request, &row).await?;
         Self::audit(
             &mut tx,
             p,

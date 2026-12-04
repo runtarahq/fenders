@@ -11,8 +11,19 @@ as both control plane and node.
 ## How it works (the shim model)
 
 - `fenders-node` is the enrolled agent. It heartbeats to its control peer over
-  pinned mTLS, takes assignments, compiles components in a confined worker and
-  starts each run as a `fenders-shim` in its own cgroup, with a uid of its own.
+  pinned mTLS, takes assignments, compiles components in a confined worker
+  dropped to a dedicated unprivileged UID/GID (`--compiler-uid`, defaulting to
+  `run_uid_base - 1`, with `PR_SET_DUMPABLE=0`), and starts each run as a
+  `fenders-shim` in its own cgroup (with 64 MiB per-run overhead and bounded
+  shim CPU reconciled against node/control-plane admission), with a uid of its
+  own. `fenders-shim` is included in signed release manifests and staging
+  verification, fails closed if started as root without `uid`/`gid`, and
+  canonicalizes host-origin request paths before refusing `/v1/run/`.
+- The native VMM scrubs host file metadata on `newfstatat`/`statx`
+  (`AT_EMPTY_PATH`) for non-mounted descriptors, refuses UDP socket creation
+  and `bind` when no DNS server is configured, sets `FD_CLOEXEC` on inherited
+  `component_fd`, and closes `/dev/kvm` and VM file descriptors before
+  entering the running seccomp filter.
 - `fenders-shim` owns the run's VM for its whole life. It relays the guest's
   host-bound origin to the **run channel**: an HTTPS endpoint the control plane
   names per launch, with a per-launch bearer credential and trust. It reports
@@ -335,8 +346,11 @@ a workspace.
   admitted while a block of the allowance (16 KiB) is left.
 - A control plane that stops gives its leases back. The lease of one that
   dies, or does not flush for 15 seconds, is charged whole as used, and
-  recorded as `transfer_allowance.gateway_conservative_bytes`: what it passed
-  is not known.
+  recorded as `transfer_allowance.gateway_conservative_bytes` (and in monthly
+  usage history): what it passed is not known. Every flush reconciles all held
+  in-memory leases against `gateway_transfer_leases` without double-charging
+  already-settled leases, suppresses same-flush re-leasing after a recall, and
+  restore activation conservatively settles remaining leases and reservations.
 - Connections are limited per listener and per peer address, with unfinished
   handshakes budgeted apart from served connections: 512 served (128 an
   address) on the management and node-control listeners, 8192 (2048 an
@@ -377,18 +391,28 @@ a workspace.
 
 ### Edges and the database
 
-- An edge (`--role edge`) holds the database credential and the run
-  channel's derived key, not the encryption key: it opens no tenant's
-  secret. It does not migrate the schema, and starts only against the one it
-  was built for. The database credential is the control process's; a role
-  limited to the tables an edge uses is not yet made.
+- An edge (`--role edge`) runs under its own `fenders-edge` system user
+  (separate from `fenders-control`), holds the database credential and the run
+  channel's derived key, not the encryption key: it opens no tenant's secret.
+  `--internal-host` binds internal listeners (`9091`, `9093`, `9095`, `9096`)
+  separately from internet-facing ports (`9090`, `9092`). It does not migrate
+  the schema, and starts only against the one it was built for. The database
+  credential is the control process's; a role limited to the tables an edge
+  uses is not yet made.
+- In split mode (`--role control` with registered edges), idle teardown and
+  eviction close the owning edge's gate over an authenticated mTLS + short-lived
+  Fernet-token RPC (`POST /_internal/close-gate/{app_id}`) before stopping an
+  app. Restore fencing revokes all registered edge pins and clears `app_edges`,
+  `edge_limit_shares`, `gateway_observations`, `gateway_sessions`, and pending
+  rollout candidates.
 - While the database cannot be reached, an edge serves what it knows, for
-  up to `--serve-stale-seconds` (600): requests to apps that serve, out of
-  the leases it holds, and shims' requests and grant renewals. What needs the
-  database (an app not known or not serving, a lease run dry, more outbound
-  bytes, run output) is answered 503 at once. A database that hangs is taken
-  for gone after two seconds (five for the flush). Past the bound nothing is
-  served from memory, and `/readyz` says not ready.
+  up to `--serve-stale-seconds` (600): requests to apps that serve (including
+  forwarding foreign apps using cached ownership), out of the leases it holds,
+  and shims' requests and grant renewals. What needs the database (an app not
+  known or not serving, a lease run dry, more outbound bytes, run output) is
+  answered 503 at once. A database that hangs is taken for gone after two
+  seconds (five for the flush). Past the bound nothing is served from memory,
+  and `/readyz` says not ready.
 - A control process that could not reach the database does not take
   sessions for dead until it has reached it for 15 seconds again.
 - The scheduler's placement of apps on edges counts apps, not their traffic.

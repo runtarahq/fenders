@@ -15,7 +15,7 @@ static i64 call(u64 n,u64 a,u64 b,u64 c,u64 d,u64 e,u64 f) {
 }
 #define CALL(n,...) call6(n,##__VA_ARGS__,0,0,0,0,0,0)
 #define call6(n,a,b,c,d,e,f,...) call(n,(u64)(a),(u64)(b),(u64)(c),(u64)(d),(u64)(e),(u64)(f))
-enum {WRITE=1,OPEN=2,CLOSE=3,FSTAT=5,MMAP=9,PREAD=17,SOCKET=41,CLONE=56,EXIT=60,FADVISE=221,EXIT_GROUP=231};
+enum {WRITE=1,OPEN=2,CLOSE=3,FSTAT=5,MMAP=9,PREAD=17,SOCKET=41,CLONE=56,EXIT=60,FADVISE=221,EXIT_GROUP=231,NEWFSTATAT=262,STATX=332};
 __attribute__((noreturn)) static void leave(u64 code) {for(;;)CALL(EXIT_GROUP,code);}
 #define CHECK(number,condition) do {if(!(condition))leave(number);} while(0)
 static int same(const char *a,const char *b) {while(*a && *a==*b){a++;b++;}return *a==*b;}
@@ -30,6 +30,19 @@ static void files(void) {
     CHECK(13,(unsigned)(st[3]>>32)==0 && (unsigned)st[4]==0); // owner, group
     CHECK(14,((unsigned)st[3]&0170000)==0100000 && (i64)st[6]>0); // a regular file, its size
     CHECK(15,st[9]==0 && st[11]==0 && st[13]==0);        // times
+    // newfstatat and statx with AT_EMPTY_PATH must scrub host metadata alike.
+    for(unsigned i=0;i<18;i++)st[i]=~0ul;
+    CHECK(110,CALL(NEWFSTATAT,fd,"",st,0x1000)==0);
+    CHECK(111,st[0]==0 && st[1]==0);
+    CHECK(112,(unsigned)(st[3]>>32)==0 && (unsigned)st[4]==0);
+    CHECK(113,((unsigned)st[3]&0170000)==0100000 && (i64)st[6]>0);
+    CHECK(114,st[9]==0 && st[11]==0 && st[13]==0);
+    u64 stx[32];for(unsigned i=0;i<32;i++)stx[i]=~0ul;
+    CHECK(115,CALL(STATX,fd,"",0x1000,0xfff,stx)==0);
+    CHECK(116,(unsigned)(stx[2]>>32)==0 && (unsigned)stx[3]==0);
+    CHECK(117,((unsigned)(stx[3]>>32)&0170000)==0100000 && (i64)stx[5]>0);
+    CHECK(118,stx[4]==0 && stx[8]==0 && stx[10]==0 && stx[12]==0 && stx[14]==0);
+    CHECK(119,stx[17]==0 && stx[18]==0);
     // Advice that would drop the shared page cache is answered and not done.
     CHECK(16,CALL(FADVISE,fd,0,0,4)==0);
     CHECK(17,CALL(FADVISE,fd,0,0,2)==0);

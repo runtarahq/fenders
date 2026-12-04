@@ -86,7 +86,11 @@ impl Store {
             ));
         }
         integer(&value["cpu_percent"], 1, 1000000)?;
-        integer(&value["memory_mib"], 88, 100000000)?;
+        integer(
+            &value["memory_mib"],
+            fenders_node_protocol::model::MIN_NODE_MEMORY_MIB,
+            100000000,
+        )?;
         integer(&value["instances"], 1, 100000)?;
         validate_runtime_digest(&value["egress_budget_launcher"])?;
         let budget = get(&value, "egress_budget_required", json!(false));
@@ -130,7 +134,7 @@ impl Store {
         let mut tx = self.transaction(false, false).await?;
         let found = rows(
             &mut tx,
-            &format!("SELECT {NODE} FROM nodes r WHERE NOT r.deleted AND ($1::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM nodes c WHERE c.id=$1)) ORDER BY r.created DESC,r.id DESC LIMIT $2"),
+            &format!("SELECT {NODE} FROM nodes r WHERE NOT r.deleted AND ($1::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM nodes c WHERE c.id=$1 AND NOT c.deleted)) ORDER BY r.created DESC,r.id DESC LIMIT $2"),
             args![before, limit + 1],
         )
         .await?;
@@ -171,7 +175,11 @@ impl Store {
         // below what is placed stops nothing; nothing more is placed.
         for (field, least, most) in [
             ("cpu_percent", 1, 1000000),
-            ("memory_mib", 88, 100000000),
+            (
+                "memory_mib",
+                fenders_node_protocol::model::MIN_NODE_MEMORY_MIB,
+                100000000,
+            ),
             ("instances", 1, 100000),
         ] {
             if let Some(v) = value.get(field) {

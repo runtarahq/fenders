@@ -97,7 +97,8 @@ pub struct Allowance {
 impl Allowance {
     pub fn validate(&self) -> Result<()> {
         if !(1..=1_000_000).contains(&self.cpu_percent)
-            || !(88..=100_000_000).contains(&self.memory_mib)
+            || !(fenders_node_protocol::model::MIN_NODE_MEMORY_MIB..=100_000_000)
+                .contains(&self.memory_mib)
             || !(1024..=1_000_000_000_000_000).contains(&self.storage_bytes)
             || !(1..=100_000).contains(&self.instances)
             || !(1024..=1_000_000_000_000_000).contains(&self.transfer_bytes)

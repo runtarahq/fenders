@@ -48,18 +48,32 @@ pub fn request_target(
 pub(crate) async fn connect(
     authority: &str,
     tls: bool,
+    deadline: tokio::time::Instant,
 ) -> Result<tokio::net::TcpStream, ErrorCode> {
     match std::env::var("FENDERS_HTTP_PUBLIC_TARGETS") {
         Ok(policy) => {
             let allowed =
                 std::env::var("FENDERS_HTTP_ALLOW").map_err(|_| ErrorCode::HttpRequestDenied)?;
             let addresses = request_target(&policy, &allowed, authority, tls)?;
-            for address in addresses {
-                if let Ok(stream) = tokio::net::TcpStream::connect(address).await {
-                    return Ok(stream);
+            let mut timed_out = false;
+            for (index, address) in addresses.iter().copied().enumerate() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(ErrorCode::ConnectionTimeout);
+                }
+                let left = (addresses.len() - index) as u32;
+                let attempt = remaining / left;
+                match tokio::time::timeout(attempt, tokio::net::TcpStream::connect(address)).await {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(_)) => {}
+                    Err(_) => timed_out = true,
                 }
             }
-            Err(ErrorCode::ConnectionRefused)
+            if timed_out {
+                Err(ErrorCode::ConnectionTimeout)
+            } else {
+                Err(ErrorCode::ConnectionRefused)
+            }
         }
         // Standalone research launch compatibility. Platform nodes always
         // supply the variable, including an empty policy.
@@ -129,7 +143,9 @@ pub fn service_root_store(
     authority: &str,
 ) -> Result<rustls::RootCertStore, ErrorCode> {
     let entries = fenders_service_trust::parse(policy).map_err(|_| ErrorCode::TlsProtocolError)?;
-    let origin = format!("https://{authority}");
+    let origin = Origin::parse(&format!("https://{authority}"))
+        .map_err(|_| ErrorCode::TlsProtocolError)?
+        .to_string();
     let mut selected = None;
     for (name, der) in entries {
         let mut roots = rustls::RootCertStore::empty();

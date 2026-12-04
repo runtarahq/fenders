@@ -15,7 +15,43 @@ use std::{
 };
 
 pub const SCHEMA: &str = include_str!("../schema.sql");
-pub type Tx = Transaction<'static, Postgres>;
+
+/// A PostgreSQL transaction managed by [`Store`]. When created for a mutation
+/// that may alter gate or launch state, committing advances the in-memory gate
+/// epoch *after* PostgreSQL commits so concurrent reads of pre-commit state
+/// cannot poison the cache under the post-commit epoch.
+pub struct Tx {
+    inner: Transaction<'static, Postgres>,
+    gates_on_commit: Option<std::sync::Arc<crate::gateway::Gateway>>,
+}
+
+impl std::ops::Deref for Tx {
+    type Target = sqlx::PgConnection;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for Tx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+impl Tx {
+    pub async fn commit(self) -> std::result::Result<(), sqlx::Error> {
+        let gates = self.gates_on_commit;
+        self.inner.commit().await?;
+        if let Some(gateway) = gates {
+            gateway.gates.changed();
+        }
+        Ok(())
+    }
+
+    pub async fn rollback(self) -> std::result::Result<(), sqlx::Error> {
+        self.inner.rollback().await
+    }
+}
 
 /// The edges' gateway, as a control process reaches it.
 pub struct EdgeGateway {
@@ -78,6 +114,8 @@ pub struct Store {
     /// The master encryption key's cipher: tenants' secrets. An edge has
     /// none ([`Store::edge_from_pool`]).
     cipher: Option<fernet::Fernet>,
+    /// Dedicated HKDF-derived cipher for opaque app-log pagination cursors.
+    log_cursor_cipher: Option<fernet::Fernet>,
     /// For run-channel credentials alone, under a key of its own: nothing
     /// encrypted with `cipher`, a tenant's secret among it, is one.
     pub(crate) channel_cipher: fernet::Fernet,
@@ -206,10 +244,11 @@ impl ListPage {
     }
 }
 /// Newest first, and after a cursor: for a list of rows `r` of `table`.
-/// `$b` is the cursor's parameter.
-fn after_cursor(table: &str, b: usize) -> String {
+/// `$b` is the cursor's parameter, scoped by `scope` (referencing alias `c`)
+/// so foreign or deleted rows cannot act as existence/timestamp oracles.
+fn after_cursor(table: &str, b: usize, scope: &str) -> String {
     format!(
-        "(${b}::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM {table} c WHERE c.id=${b}))"
+        "(${b}::text IS NULL OR (r.created,r.id)<(SELECT c.created,c.id FROM {table} c WHERE c.id=${b} AND {scope}))"
     )
 }
 
@@ -247,18 +286,60 @@ pub(crate) fn purpose_cipher(key: &str, purpose: &str) -> Result<fernet::Fernet>
         .ok_or_else(|| Error::invalid("invalid encryption key"))
 }
 
+/// Overwrites `bytes` with zeroes using volatile writes and a compiler fence
+/// so the compiler cannot elide clearing secret key material or plaintext.
+pub(crate) fn zeroize(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to a byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Reads a private secret/key file safely: refuses symlinks (`O_NOFOLLOW`),
+/// non-regular files (FIFOs/sockets/devices, opened with `O_NONBLOCK`), files
+/// readable by group/other (`mode & 0o077 != 0`), files not owned by the
+/// current effective UID, and files exceeding `max_bytes`.
+pub(crate) fn read_private_file(
+    path: &Path,
+    max_bytes: u64,
+    invalid_msg: &'static str,
+) -> Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(Error::invalid(invalid_msg));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        zeroize(&mut bytes);
+        return Err(Error::invalid(invalid_msg));
+    }
+    Ok(bytes)
+}
+
 /// The key derived from the encryption key `key` for one `purpose`.
 fn purpose_key(key: &str, purpose: &str) -> Result<String> {
     use base64::Engine;
     let invalid = || Error::invalid("invalid encryption key");
     let engine = base64::engine::general_purpose::URL_SAFE;
-    let secret = engine.decode(key.trim()).map_err(|_| invalid())?;
+    let mut secret = engine.decode(key.trim()).map_err(|_| invalid())?;
     let mut derived = [0u8; 32];
-    hkdf::Hkdf::<sha2::Sha256>::new(Some(b"fenders-purpose-key-v1"), &secret)
-        .expand(purpose.as_bytes(), &mut derived)
-        .map_err(|_| invalid())?;
+    let expand = hkdf::Hkdf::<sha2::Sha256>::new(Some(b"fenders-purpose-key-v1"), &secret)
+        .expand(purpose.as_bytes(), &mut derived);
+    zeroize(&mut secret);
+    expand.map_err(|_| invalid())?;
     let key = engine.encode(derived);
-    derived.fill(0);
+    zeroize(&mut derived);
     Ok(key)
 }
 
@@ -304,10 +385,12 @@ impl Store {
         let key = crate::key_rotation::read_key(&key)?;
         let cipher =
             fernet::Fernet::new(&key).ok_or_else(|| Error::invalid("invalid encryption key"))?;
+        let log_cursor_cipher = purpose_cipher(&key, crate::app_logs::CURSOR_PURPOSE)?;
         Self::assemble(
             pool,
             state,
             Some(cipher),
+            Some(log_cursor_cipher),
             purpose_cipher(&key, crate::run_channel::PURPOSE)?,
             digest(&key),
         )
@@ -318,13 +401,14 @@ impl Store {
     pub fn edge_from_pool(pool: PgPool, state: &Path) -> Result<Self> {
         private_directory(state)?;
         let file = state.join("edge.key");
-        if fs::symlink_metadata(&file)?.permissions().mode() & 0o077 != 0 {
-            return Err(Error::invalid(
-                "edge key file must not be readable by others",
-            ));
-        }
-        let edge: Value = serde_json::from_slice(&fs::read(&file)?)
-            .map_err(|_| Error::invalid("invalid edge key file"))?;
+        let mut raw = read_private_file(
+            &file,
+            4096,
+            "edge key file must be a private owned regular file",
+        )?;
+        let edge: Value =
+            serde_json::from_slice(&raw).map_err(|_| Error::invalid("invalid edge key file"))?;
+        zeroize(&mut raw);
         let (Some(key_id), Some(channel)) =
             (edge["key_id"].as_str(), edge["run_channel_key"].as_str())
         else {
@@ -332,7 +416,7 @@ impl Store {
         };
         let channel =
             fernet::Fernet::new(channel).ok_or_else(|| Error::invalid("invalid edge key file"))?;
-        Self::assemble(pool, state, None, channel, key_id.to_owned())
+        Self::assemble(pool, state, None, None, channel, key_id.to_owned())
             .map(|store| store.serving(Serves::Edge))
     }
     pub async fn connect_edge(dsn: &str, state: &Path) -> Result<Self> {
@@ -352,6 +436,7 @@ impl Store {
         pool: PgPool,
         state: &Path,
         cipher: Option<fernet::Fernet>,
+        log_cursor_cipher: Option<fernet::Fernet>,
         channel_cipher: fernet::Fernet,
         encryption_key_id: String,
     ) -> Result<Self> {
@@ -360,6 +445,7 @@ impl Store {
             lock_waiters: std::sync::Arc::new(tokio::sync::Semaphore::new(LOCK_WAITERS)),
             state: state.canonicalize()?,
             cipher,
+            log_cursor_cipher,
             channel_cipher,
             encryption_key_id,
             public_egress: None,
@@ -445,6 +531,15 @@ impl Store {
             )
         })
     }
+    /// The HKDF-derived cipher for opaque app-log pagination cursors.
+    pub(crate) fn log_cursor_cipher(&self) -> Result<&fernet::Fernet> {
+        self.log_cursor_cipher.as_ref().ok_or_else(|| {
+            Error::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "this process holds no encryption key: ask the control plane",
+            )
+        })
+    }
     /// Whether the database's schema is the one this binary was built for,
     /// for a process that does not migrate it: an edge.
     pub async fn check_schema(&self) -> Result<()> {
@@ -506,13 +601,30 @@ impl Store {
             return Ok(None);
         }
         let epoch = self.gateway.gates.epoch();
-        let owner = match self.gateway.gates.look(hostname) {
-            crate::gate::Look::Warm(gate) => gate.owner,
-            _ if self.gateway.outage.serving_stale() => self
-                .gateway
+        let stale_owner = || {
+            self.gateway
                 .gates
                 .stale(hostname)
-                .and_then(|gate| gate.owner),
+                .and_then(|gate| gate.owner)
+                .or_else(|| {
+                    self.gateway
+                        .owners
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(hostname)
+                        .and_then(|(owner, _, _)| owner.clone())
+                })
+        };
+        let outage = &self.gateway.outage;
+        let owner = match self.gateway.gates.look(hostname) {
+            crate::gate::Look::Warm(gate) => gate.owner,
+            _ if outage.down_for().is_some() => {
+                if outage.serving_stale() {
+                    stale_owner()
+                } else {
+                    return Err(Error::database_unavailable());
+                }
+            }
             _ => {
                 // What was read is believed as a gate is: for as long as it
                 // is fresh, and the gates' epoch has not moved, as a change
@@ -528,23 +640,44 @@ impl Store {
                 match known {
                     Some(owner) => owner,
                     None => {
-                        let mut tx = self.transaction(false, false).await?;
-                        let owner = crate::db::optional(&mut tx,"SELECT x.edge_id FROM app_http h JOIN app_edges x ON x.app_id=h.app_id WHERE h.hostname=$1",crate::args![hostname]).await?
+                        let fetched = crate::outage::within(crate::outage::READ_WITHIN, async {
+                            let mut tx = self.transaction(false, false).await?;
+                            let owner = crate::db::optional(
+                                &mut tx,
+                                "SELECT x.edge_id FROM app_http h JOIN app_edges x ON x.app_id=h.app_id WHERE h.hostname=$1",
+                                crate::args![hostname],
+                            )
+                            .await?
                             .and_then(|row| row["edge_id"].as_str().map(str::to_owned));
-                        let mut owners = self
-                            .gateway
-                            .owners
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        // Bounded: a flood of made-up names forgets the rest.
-                        if owners.len() >= 65536 {
-                            owners.clear();
+                            Ok(owner)
+                        })
+                        .await;
+                        match fetched {
+                            Ok(owner) => {
+                                let mut owners = self
+                                    .gateway
+                                    .owners
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                // Bounded: a flood of made-up names forgets the rest.
+                                if owners.len() >= 65536 {
+                                    owners.clear();
+                                }
+                                owners.insert(
+                                    hostname.to_owned(),
+                                    (owner.clone(), std::time::Instant::now(), epoch),
+                                );
+                                owner
+                            }
+                            Err(error) => {
+                                self.confirm_outage(&error).await;
+                                if outage.serving_stale() {
+                                    stale_owner()
+                                } else {
+                                    return Err(error);
+                                }
+                            }
                         }
-                        owners.insert(
-                            hostname.to_owned(),
-                            (owner.clone(), std::time::Instant::now(), epoch),
-                        );
-                        owner
                     }
                 }
             }
@@ -661,9 +794,6 @@ impl Store {
                 .await?;
             self.load.locked(asked.elapsed());
             drop(turn);
-            if changes_gates {
-                self.gateway.gates.changed();
-            }
         }
         if !recovery {
             let barrier: Value =
@@ -678,7 +808,10 @@ impl Store {
                 ));
             }
         }
-        Ok(tx)
+        Ok(Tx {
+            inner: tx,
+            gates_on_commit: (mutate && changes_gates).then(|| self.gateway.clone()),
+        })
     }
     pub async fn migrate(&self) -> Result<()> {
         let mut tx = self.transaction(true, true).await?;
@@ -715,7 +848,7 @@ impl Store {
         .fetch_one(&mut *tx)
         .await?;
         if unbound {
-            crate::key_rotation::validate_or_reencrypt(&mut tx, self.cipher()?, None).await?;
+            crate::key_rotation::validate_or_reencrypt(&mut tx.inner, self.cipher()?, None).await?;
         }
         sqlx::query("UPDATE recovery_barrier SET encryption_key_id=$1 WHERE singleton AND encryption_key_id IS NULL")
             .bind(&self.encryption_key_id).execute(&mut *tx).await?;
@@ -733,8 +866,16 @@ impl Store {
         if !path.try_exists()? {
             private_file(&path, token("fnd_op_")?.as_bytes())?;
         }
-        let credential = fs::read_to_string(&path)?;
-        let credential = credential.trim();
+        let mut raw = read_private_file(
+            &path,
+            512,
+            "operator credential file must be a private owned regular file",
+        )?;
+        let credential = std::str::from_utf8(&raw)
+            .map_err(|_| Error::invalid("invalid operator credential file"))?
+            .trim()
+            .to_owned();
+        zeroize(&mut raw);
         if !credential.starts_with("fnd_op_") || credential.len() > 256 {
             return Err(Error::invalid("invalid operator credential file"));
         }
@@ -743,11 +884,11 @@ impl Store {
         // which nothing could issue or renew a tenant's credentials). One
         // that was revoked, as a restore revokes every credential, stays so.
         sqlx::query("INSERT INTO credentials (id,token_hash,name,role,expires) VALUES ($1,$2,'bootstrap','operator','infinity') ON CONFLICT (token_hash) DO UPDATE SET expires='infinity' WHERE NOT credentials.revoked")
-            .bind(uid()).bind(digest(credential)).execute(&mut *tx).await?;
+            .bind(uid()).bind(digest(&credential)).execute(&mut *tx).await?;
         // And only it: a credential the file held before is revoked, so that
         // replacing the file and starting again is how one that leaked ends.
         sqlx::query("UPDATE credentials SET revoked=true WHERE role='operator' AND name='bootstrap' AND token_hash<>$1 AND NOT revoked")
-            .bind(digest(credential)).execute(&mut *tx).await?;
+            .bind(digest(&credential)).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(path)
     }
@@ -756,12 +897,24 @@ impl Store {
     /// in the transaction that acts for it, and before a change, whether its
     /// workspace may still be changed.
     pub(crate) async fn live_principal(tx: &mut Tx, p: &Principal) -> Result<()> {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM credentials WHERE id=$1 AND NOT revoked AND expires>now() AND role=$2 AND tenant_id IS NOT DISTINCT FROM $3 AND project_id IS NOT DISTINCT FROM $4 AND api_permissions IS NOT DISTINCT FROM $5)",
+        )
+        .bind(&p.id)
+        .bind(p.role.as_str())
+        .bind(&p.tenant_id)
+        .bind(&p.project_id)
+        .bind(
+            p.api_permissions
+                .as_ref()
+                .map(|permissions| serde_json::json!(permissions)),
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if !valid {
+            return Err(Error::unauthorized());
+        }
         if let Some(tenant) = &p.tenant_id {
-            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM credentials WHERE id=$1 AND NOT revoked AND expires>now() AND role=$2 AND tenant_id=$3 AND project_id IS NOT DISTINCT FROM $4 AND api_permissions IS NOT DISTINCT FROM $5)")
-                .bind(&p.id).bind(p.role.as_str()).bind(tenant).bind(&p.project_id).bind(p.api_permissions.as_ref().map(|permissions| serde_json::json!(permissions))).fetch_one(&mut **tx).await?;
-            if !valid {
-                return Err(Error::unauthorized());
-            }
             let writing: bool = sqlx::query_scalar(
                 "SELECT COALESCE(current_setting('fenders.mutation',true),'')='true'",
             )
@@ -821,7 +974,7 @@ impl Store {
             Self::require_workspace_active(tx, tenant).await?;
         }
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM projects WHERE tenant_id=$1 AND id=$2 AND NOT deleted)",
+            "SELECT EXISTS (SELECT 1 FROM projects p JOIN tenants t ON t.id=p.tenant_id WHERE p.tenant_id=$1 AND p.id=$2 AND NOT p.deleted AND t.deleted_at IS NULL)",
         )
         .bind(tenant)
         .bind(project)
@@ -864,7 +1017,7 @@ impl Store {
             // A workspace's own credentials see its plan and its state, not
             // what the operator wrote of it for itself: the reason it gave
             // for a suspension, and the revisions of its own edits.
-            &format!("SELECT CASE WHEN $1 THEN {WORKSPACE} ELSE {WORKSPACE}-ARRAY['lifecycle_reason','lifecycle_revision','allowance_revision'] END FROM tenants t WHERE ($1 OR t.id=$2) AND t.deleted_at IS NULL AND ($3::text IS NULL OR (t.created,t.id)<(SELECT c.created,c.id FROM tenants c WHERE c.id=$3)) ORDER BY t.created DESC,t.id DESC LIMIT $4"),
+            &format!("SELECT CASE WHEN $1 THEN {WORKSPACE} ELSE {WORKSPACE}-ARRAY['lifecycle_reason','lifecycle_revision','allowance_revision'] END FROM tenants t WHERE ($1 OR t.id=$2) AND t.deleted_at IS NULL AND ($3::text IS NULL OR (t.created,t.id)<(SELECT c.created,c.id FROM tenants c WHERE c.id=$3 AND ($1 OR c.id=$2) AND c.deleted_at IS NULL)) ORDER BY t.created DESC,t.id DESC LIMIT $4"),
         )
         .bind(p.role == Role::Operator)
         .bind(&p.tenant_id)
@@ -991,11 +1144,12 @@ impl Store {
             return Ok(row);
         }
         if let Some(expected) = value.expected_revision {
-            let current: Option<i64> =
-                sqlx::query_scalar("SELECT allowance_revision FROM tenants WHERE id=$1 FOR UPDATE")
-                    .bind(tenant)
-                    .fetch_optional(&mut *tx)
-                    .await?;
+            let current: Option<i64> = sqlx::query_scalar(
+                "SELECT allowance_revision FROM tenants WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
+            )
+            .bind(tenant)
+            .fetch_optional(&mut *tx)
+            .await?;
             if current.ok_or_else(Error::missing)? != expected {
                 return Err(Error::new(
                     StatusCode::CONFLICT,
@@ -1005,11 +1159,13 @@ impl Store {
             }
         }
         if let Some(size) = &value.default_app_size {
-            let changed = sqlx::query("UPDATE tenants SET default_app_size=$2 WHERE id=$1")
-                .bind(tenant)
-                .bind(size)
-                .execute(&mut *tx)
-                .await?;
+            let changed = sqlx::query(
+                "UPDATE tenants SET default_app_size=$2 WHERE id=$1 AND deleted_at IS NULL",
+            )
+            .bind(tenant)
+            .bind(size)
+            .execute(&mut *tx)
+            .await?;
             if changed.rows_affected() == 0 {
                 return Err(Error::missing());
             }
@@ -1086,14 +1242,13 @@ impl Store {
                 Self::audit(tx, p, "tenant.allowance", tenant, tenant, json!(allowance)).await?;
                 row
             }
-            None => {
-                sqlx::query_scalar::<_, Value>(&format!(
-                    "SELECT {WORKSPACE} FROM tenants t WHERE id=$1"
-                ))
-                .bind(tenant)
-                .fetch_one(&mut **tx)
-                .await?
-            }
+            None => sqlx::query_scalar::<_, Value>(&format!(
+                "SELECT {WORKSPACE} FROM tenants t WHERE id=$1 AND deleted_at IS NULL"
+            ))
+            .bind(tenant)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(Error::missing)?,
         };
         Ok(row)
     }
@@ -1108,7 +1263,7 @@ impl Store {
                 "allowance is below current usage or reservations",
             ));
         }
-        let row = sqlx::query_scalar::<_, Value>(&format!("UPDATE tenants AS t SET cpu_percent=$2,memory_mib=$3,storage_bytes=$4,instances=$5,transfer_bytes=$6 WHERE id=$1 RETURNING {WORKSPACE}"))
+        let row = sqlx::query_scalar::<_, Value>(&format!("UPDATE tenants AS t SET cpu_percent=$2,memory_mib=$3,storage_bytes=$4,instances=$5,transfer_bytes=$6 WHERE id=$1 AND deleted_at IS NULL RETURNING {WORKSPACE}"))
             .bind(tenant).bind(a.cpu_percent).bind(a.memory_mib).bind(a.storage_bytes).bind(a.instances).bind(a.transfer_bytes).fetch_optional(&mut **tx).await?.ok_or_else(Error::missing)?;
         Ok(row)
     }
@@ -1121,7 +1276,16 @@ impl Store {
         let (before, limit) = page.bounds(1000)?;
         let mut tx = self.transaction(false, false).await?;
         Self::live_principal(&mut tx, p).await?;
-        let rows = sqlx::query_scalar::<_, Value>(&format!("SELECT {PROJECT} FROM projects p WHERE p.tenant_id=$1 AND NOT p.deleted AND ($2::text IS NULL OR p.id=$2) AND ($3::text IS NULL OR (p.created,p.id)<(SELECT c.created,c.id FROM projects c WHERE c.id=$3)) ORDER BY p.created DESC,p.id DESC LIMIT $4"))
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tenants WHERE id=$1 AND deleted_at IS NULL)",
+        )
+        .bind(tenant)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            return Err(Error::missing());
+        }
+        let rows = sqlx::query_scalar::<_, Value>(&format!("SELECT {PROJECT} FROM projects p WHERE p.tenant_id=$1 AND NOT p.deleted AND ($2::text IS NULL OR p.id=$2) AND ($3::text IS NULL OR (p.created,p.id)<(SELECT c.created,c.id FROM projects c WHERE c.id=$3 AND c.tenant_id=$1 AND NOT c.deleted AND ($2::text IS NULL OR c.id=$2))) ORDER BY p.created DESC,p.id DESC LIMIT $4"))
             .bind(tenant).bind(&p.project_id).bind(before).bind(limit + 1).fetch_all(&mut *tx).await?;
         Ok(ListPage::page(rows, limit))
     }
@@ -1140,6 +1304,7 @@ impl Store {
         let (display_name, slug) = crate::workspaces::project_name(&value.name)?;
         let mut tx = self.transaction(true, false).await?;
         Self::live_principal(&mut tx, p).await?;
+        Self::require_workspace_active(&mut tx, tenant).await?;
         if let Some(key) = key
             && let Some(row) = crate::customer_api::receipt(&mut tx, tenant, key, &request).await?
         {
@@ -1317,9 +1482,10 @@ impl Store {
         limit: i64,
     ) -> Result<()> {
         let counted = match table {
-            "secrets" | "apps" => format!("SELECT count(*) FROM {table} WHERE tenant_id=$1"),
-            // A project that was deleted is kept, for what names it; it is
-            // not one of the workspace's projects any more.
+            "secrets" => "SELECT count(*) FROM secrets WHERE tenant_id=$1".to_owned(),
+            // Soft-deleted apps and projects stay as tombstones for history,
+            // not as active workspace objects counting toward the cap.
+            "apps" => "SELECT count(*) FROM apps WHERE tenant_id=$1 AND NOT deleted".to_owned(),
             "projects" => "SELECT count(*) FROM projects WHERE tenant_id=$1 AND NOT deleted".to_owned(),
             // Those that still open anything.
             "credentials" => "SELECT count(*) FROM credentials WHERE tenant_id=$1 AND NOT revoked AND expires>now()".to_owned(),
@@ -1432,7 +1598,7 @@ impl Store {
         let mut tx = self.transaction(false, false).await?;
         Self::project(&mut tx, p, tenant, project, false).await?;
         let mut rows = sqlx::query_scalar::<_, Value>(&format!(
-            "SELECT {OPERATION} FROM operations o {OPERATION_RUN} WHERE o.tenant_id=$1 AND o.project_id=$2 AND ($3::text IS NULL OR o.id=$3) AND ($4::text IS NULL OR (o.created,o.id)<(SELECT c.created,c.id FROM operations c WHERE c.id=$4)) ORDER BY o.created DESC,o.id DESC LIMIT $5"
+            "SELECT {OPERATION} FROM operations o {OPERATION_RUN} WHERE o.tenant_id=$1 AND o.project_id=$2 AND ($3::text IS NULL OR o.id=$3) AND ($4::text IS NULL OR (o.created,o.id)<(SELECT c.created,c.id FROM operations c WHERE c.id=$4 AND c.tenant_id=$1 AND c.project_id=$2)) ORDER BY o.created DESC,o.id DESC LIMIT $5"
         ))
         .bind(tenant)
         .bind(project)
@@ -1508,7 +1674,11 @@ impl Store {
         let (before, limit) = page.bounds(1000)?;
         let query = format!(
             "SELECT {projection} FROM {table} r WHERE r.tenant_id=$1 AND r.project_id=$2 AND ($3::text IS NULL OR r.id=$3) AND ($4<>'artifacts' OR to_jsonb(r)->>'retired_at' IS NULL) AND {} ORDER BY r.created DESC,r.id DESC LIMIT $6",
-            after_cursor(table, 5)
+            after_cursor(
+                table,
+                5,
+                "c.tenant_id=$1 AND c.project_id=$2 AND ($4<>'artifacts' OR to_jsonb(c)->>'retired_at' IS NULL)"
+            )
         );
         let mut rows = sqlx::query_scalar::<_, Value>(&query)
             .bind(tenant)

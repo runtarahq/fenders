@@ -78,12 +78,41 @@ pub fn edge(store: Store) -> Router {
 }
 
 async fn edge_dispatch(State(store): State<Store>, req: Request) -> Result<Response> {
+    let request_id = crate::model::uid();
+    let head = req.method() == axum::http::Method::HEAD;
+    let mut response = match edge_dispatch_inner(&store, req).await {
+        Ok(response) => response,
+        Err(error) => error_response(error, &request_id),
+    };
+    if head {
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    let headers = response.headers_mut();
+    headers.insert(
+        "X-Request-Id",
+        request_id.parse().map_err(|_| Error::internal())?,
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
+}
+
+async fn edge_dispatch_inner(store: &Store, req: Request) -> Result<Response> {
     let (parts, _) = req.into_parts();
     let method = match parts.method.as_str() {
         "HEAD" => "GET",
         method => method,
     };
-    match (method, parts.uri.path()) {
+    let path = parts.uri.path();
+    if matches!(path, "/healthz" | "/readyz" | "/v1/control-plane/status") && method != "GET" {
+        return Err(
+            Error::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+                .with_header(header::ALLOW, "GET, HEAD"),
+        );
+    }
+    match (method, path) {
         ("GET", "/healthz") => Ok(Json(json!({"status":"ok"})).into_response()),
         // An edge is ready while it serves, from memory if it must: what
         // watches it is to take it out only when it serves nothing.
@@ -104,11 +133,7 @@ async fn edge_dispatch(State(store): State<Store>, req: Request) -> Result<Respo
                 .and_then(|v| v.strip_prefix("Bearer "))
                 .ok_or_else(Error::unauthorized)?;
             let p = store.authenticate(token).await?;
-            Ok((
-                [(header::CACHE_CONTROL, "no-store")],
-                Json(store.background_status(&p)?),
-            )
-                .into_response())
+            Ok(Json(store.background_status(&p)?).into_response())
         }
         _ => Err(Error::missing()),
     }
@@ -200,47 +225,49 @@ fn offered(key: &str) -> Option<&str> {
 fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| Error::invalid("invalid or missing fields"))
 }
+fn error_response(error: Error, request_id: &str) -> Response {
+    // Out of allowance is not too many requests: nothing is cured
+    // by asking again later, so it is not answered as a rate is.
+    let status = if error.code() == crate::db::QUOTA {
+        StatusCode::CONFLICT
+    } else {
+        error.status
+    };
+    let mut response = (
+        status,
+        Json(json!({"error":error.message,"code":error.code(),"request_id":request_id})),
+    )
+        .into_response();
+    if let Some((name, value)) = error.header
+        && let Ok(value) = header::HeaderValue::from_str(&value)
+    {
+        response.headers_mut().insert(name, value);
+    }
+    // What was wanted, as a client that negotiates would ask.
+    if status == StatusCode::UNAUTHORIZED {
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            header::HeaderValue::from_static("Bearer"),
+        );
+    }
+    // A rate that does not say when it turns is one of things in
+    // progress (uploads, lookups): there is room in a moment.
+    if status == StatusCode::TOO_MANY_REQUESTS
+        && !response.headers().contains_key(header::RETRY_AFTER)
+    {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    }
+    response
+}
+
 async fn dispatch(State(state): State<ApiState>, req: Request) -> Result<Response> {
     let request_id = crate::model::uid();
     let head = req.method() == axum::http::Method::HEAD;
     let mut response = match dispatch_inner(State(state), req).await {
         Ok(response) => response,
-        Err(error) => {
-            // Out of allowance is not too many requests: nothing is cured
-            // by asking again later, so it is not answered as a rate is.
-            let status = if error.code() == crate::db::QUOTA {
-                StatusCode::CONFLICT
-            } else {
-                error.status
-            };
-            let mut response = (
-                status,
-                Json(json!({"error":error.message,"code":error.code(),"request_id":request_id})),
-            )
-                .into_response();
-            if let Some((name, value)) = error.header
-                && let Ok(value) = header::HeaderValue::from_str(&value)
-            {
-                response.headers_mut().insert(name, value);
-            }
-            // What was wanted, as a client that negotiates would ask.
-            if status == StatusCode::UNAUTHORIZED {
-                response.headers_mut().insert(
-                    header::WWW_AUTHENTICATE,
-                    header::HeaderValue::from_static("Bearer"),
-                );
-            }
-            // A rate that does not say when it turns is one of things in
-            // progress (uploads, lookups): there is room in a moment.
-            if status == StatusCode::TOO_MANY_REQUESTS
-                && !response.headers().contains_key(header::RETRY_AFTER)
-            {
-                response
-                    .headers_mut()
-                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-            }
-            response
-        }
+        Err(error) => error_response(error, &request_id),
     };
     // HEAD is GET without what it would have said.
     if head {
@@ -315,6 +342,11 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(Error::unauthorized)?;
     let p = store.authenticate(token).await?;
+    // A path that matches no route under any method is 404 for every caller,
+    // including tenant keys outside `/v1/workspaces/*`.
+    if !METHODS.iter().any(|m| exists(m)) {
+        return Err(Error::missing());
+    }
     // A route that is one, asked with a method it does not take, is told
     // which it takes. A key is told nothing of the operator's routes: its request for one that exists
     // is refused below as it always was, and here it hears only of the
@@ -480,7 +512,11 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
                 "http-sample",
             ],
         ) => {
-            let sample = parse::<HttpSample>(&bytes)?;
+            let sample = if bytes.is_empty() {
+                HttpSample::default()
+            } else {
+                parse::<HttpSample>(&bytes)?
+            };
             let hostname = store
                 .app_sample_hostname_for(&p, tenant, project, app, &sample.method, &sample.path)
                 .await?;
@@ -601,6 +637,7 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
             issued
         }
         ("DELETE", ["v1", "workspaces", tenant, "api-keys", id]) => {
+            no_body(&bytes)?;
             store.revoke_credential(&p, tenant, id).await?
         }
         ("GET", ["v1", "workspaces", tenant, "usage", "history"]) => {
@@ -932,6 +969,10 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
                 "cancel",
             ],
         ) => {
+            if !bytes.is_empty() && serde_json::from_slice::<Value>(&bytes).ok() != Some(json!({}))
+            {
+                return Err(Error::invalid("cancelling a run takes no body"));
+            }
             store
                 .cancel_app_run(&p, tenant, project, app, run, key)
                 .await?
@@ -1049,7 +1090,7 @@ async fn dispatch_inner(State(state): State<ApiState>, req: Request) -> Result<R
                 .map_err(|_| Error::invalid("invalid version page query"))?
                 .0;
             store
-                .app_versions(&p, tenant, project, app, page.before)
+                .app_version_page(&p, tenant, project, app, page)
                 .await?
         }
         (
@@ -1403,6 +1444,16 @@ struct HttpSample {
     content_type: Option<String>,
     body: Option<String>,
 }
+impl Default for HttpSample {
+    fn default() -> Self {
+        Self {
+            method: sample_method(),
+            path: sample_path(),
+            content_type: None,
+            body: None,
+        }
+    }
+}
 fn sample_method() -> String {
     "GET".into()
 }
@@ -1556,7 +1607,7 @@ pub(crate) async fn gateway_dispatch(
 ) -> Result<Response> {
     // Paths under `/_fenders/` are the platform's: the gateway asks an app
     // for them itself (a WebSocket's events), a client cannot.
-    if req.uri().path().starts_with(crate::websocket::RESERVED) {
+    if crate::websocket::is_reserved_path(req.uri().path()) {
         return Err(Error::missing());
     }
     // A request's head is given to the app's shim in one bounded frame: a
@@ -1585,7 +1636,12 @@ pub(crate) async fn gateway_dispatch(
         if let Some(owner) = state.store.foreign_owner(&host).await? {
             return state
                 .store
-                .forward(&owner, crate::forward::Listener::Gateway, req)
+                .forward(
+                    &owner,
+                    crate::forward::Listener::Gateway,
+                    Some(host.as_str()),
+                    req,
+                )
                 .await;
         }
         return gateway_dispatch_owned(state, req).await;
@@ -1608,6 +1664,57 @@ pub(crate) async fn gateway_event(state: ApiState, request: Request) -> Result<R
     gateway_dispatch_tracked(State(state), request, &mut false).await
 }
 
+/// Parses and strictly validates an HTTP `Host` / `:authority` value as
+/// `hostname [":" port]`, returning the canonical lowercase hostname without
+/// trailing dot or port. Rejects userinfo (`@`), paths (`/`), queries (`?`),
+/// empty/invalid ports, whitespace, and malformed DNS labels.
+fn parse_gateway_host(raw: &str, domain: &str) -> Result<String> {
+    if raw.is_empty()
+        || raw.len() > 260
+        || raw.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\' | b'[' | b']')
+        })
+    {
+        return Err(Error::invalid("invalid Host header"));
+    }
+    let host_part = match raw.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err_and(|_| true)
+                || port.parse::<u16>().ok() == Some(0)
+            {
+                return Err(Error::invalid("invalid Host header"));
+            }
+            h
+        }
+        None => raw,
+    };
+    let lower = host_part.to_ascii_lowercase();
+    let host = lower.strip_suffix('.').unwrap_or(&lower);
+    if host.is_empty()
+        || host.len() > 253
+        || !host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return Err(Error::invalid("invalid Host header"));
+    }
+    let domain = domain.to_ascii_lowercase();
+    if !host.ends_with(&format!(".{domain}")) {
+        return Err(Error::missing());
+    }
+    Ok(host.to_owned())
+}
+
 /// The app host a request names, when it is under the application domain.
 fn gateway_host(parts: &axum::http::request::Parts, domain: &str) -> Result<String> {
     // HTTP/2 names the host in the request's authority and sends no Host
@@ -1624,24 +1731,23 @@ fn gateway_host(parts: &axum::http::request::Parts, domain: &str) -> Result<Stri
         (0, Some(authority)) if parts.version == axum::http::Version::HTTP_2 => authority.as_str(),
         _ => return Err(Error::invalid("one Host header is required")),
     };
-    let host = host
-        .rsplit('@')
-        .next()
-        .unwrap()
-        .split(':')
-        .next()
-        .unwrap()
-        .to_lowercase();
-    let host = host.trim_end_matches('.');
-    if !host.ends_with(&format!(".{domain}")) {
-        return Err(Error::missing());
-    }
-    Ok(host.to_owned())
+    parse_gateway_host(host, domain)
 }
 
 /// Gateway requests a process has in flight at once; more are refused
 /// with 503.
 pub const GATEWAY_REQUESTS: usize = 4096;
+
+/// Shared concurrency gate for all gateway HTTP requests and WebSocket upgrades.
+pub(crate) fn acquire_gateway_permit() -> Result<tokio::sync::SemaphorePermit<'static>> {
+    static REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GATEWAY_REQUESTS);
+    REQUESTS.try_acquire().map_err(|_| {
+        Error::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway capacity exhausted",
+        )
+    })
+}
 
 async fn gateway_dispatch_tracked(
     State(state): State<ApiState>,
@@ -1649,16 +1755,7 @@ async fn gateway_dispatch_tracked(
     dispatched: &mut bool,
 ) -> Result<Response> {
     use crate::db::s;
-    // Requests in flight at once in this process. One waiting for its app
-    // to start holds its body unread, in its connection: thousands may
-    // wait together, as many do when traffic comes to idle apps.
-    static REQUESTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GATEWAY_REQUESTS);
-    let permit = REQUESTS.try_acquire().map_err(|_| {
-        Error::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "gateway capacity exhausted",
-        )
-    })?;
+    let permit = acquire_gateway_permit()?;
     let (parts, body) = req.into_parts();
     let host = gateway_host(&parts, &state.domain)?;
     let host = host.as_str();
@@ -1726,10 +1823,11 @@ async fn gateway_dispatch_tracked(
                 meter: meter.clone(),
                 armed: true,
             };
-            Ok::<_, Error>((route, lease, meter, settle))
+            Ok::<_, Error>((route, lease, meter, settle, permit))
         })
     };
-    let (route, lease, meter, settle) = admission.await.map_err(|_| Error::internal())??;
+    let (route, lease, meter, settle, permit) =
+        admission.await.map_err(|_| Error::internal())??;
     use crate::http_exchange::{Message, Offer, pipe, pump};
     // The app's shim takes the request from the exchange and posts the
     // answer there: no node is called. Neither body is held whole.
@@ -1815,27 +1913,34 @@ async fn gateway_dispatch_tracked(
         Ok((mut response, answer)) => {
             // The response's head goes to the client now; its body follows
             // as the app sends it, and the request is settled when that ends.
-            let (tx, response_body) = pipe();
+            let (tx, response_body, abort) = crate::http_exchange::pipe_abortable();
             *response.body_mut() = response_body;
             let status = response.status().as_u16();
             let store = state.store.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let admit = meter.clone();
-                let download = pump(answer, tx, Some(GATEWAY_STREAM_IDLE), move |bytes| {
-                    let admit = admit.clone();
-                    async move { admit.admit(Way::Out, bytes).await }
-                });
-                tokio::pin!(download);
-                let limit = tokio::time::sleep(GATEWAY_STREAM_LIMIT);
-                tokio::pin!(limit);
-                let mut renew = tokio::time::interval(GATEWAY_RENEW);
-                renew.tick().await;
-                let whole = loop {
-                    tokio::select! {
-                        (_, cut) = &mut download => break cut.is_none(),
-                        _ = &mut limit => break false,
-                        _ = renew.tick() => meter.renew().await,
+                let whole = {
+                    let download = pump(answer, tx, Some(GATEWAY_STREAM_IDLE), move |bytes| {
+                        let admit = admit.clone();
+                        async move { admit.admit(Way::Out, bytes).await }
+                    });
+                    tokio::pin!(download);
+                    let limit = tokio::time::sleep(GATEWAY_STREAM_LIMIT);
+                    tokio::pin!(limit);
+                    let mut renew = tokio::time::interval(GATEWAY_RENEW);
+                    renew.tick().await;
+                    loop {
+                        tokio::select! {
+                            (_, cut) = &mut download => break cut.is_none(),
+                            _ = &mut limit => {
+                                // Signal truncation before `download` (and its `tx`) drops
+                                // so the client never sees a clean EOF on a truncated body.
+                                abort.abort();
+                                break false;
+                            }
+                            _ = renew.tick() => meter.renew().await,
+                        }
                     }
                 };
                 // A request body the app did not read to its end is not

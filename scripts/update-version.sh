@@ -14,16 +14,26 @@ fi
 
 cd "$(dirname "$0")/.."
 
+replace_first() {
+    local file=$1 pattern=$2 replacement=$3 tmp
+    tmp=$(mktemp "${file}.XXXXXX")
+    awk -v pat="$pattern" -v rep="$replacement" '
+        !done && $0 ~ pat { sub(pat, rep); done = 1 }
+        { print }
+    ' "$file" > "$tmp"
+    mv "$tmp" "$file"
+}
+
 echo "$version" > VERSION
 # The workspace members: the first `version = ` line is the [package] one.
 for toml in crates/*/Cargo.toml; do
-    sed -i "0,/^version = \"[^\"]*\"/s//version = \"$version\"/" "$toml"
+    replace_first "$toml" '^version = "[^"]*"' "version = \"$version\""
 done
 # The API contract states the version of the control plane that serves it
 # (customer_api::tests::the_contract_is_this_versions): info.version, the
 # first "version" in the file.
 openapi=crates/fenders-control-plane/static/api/openapi.json
-sed -i "0,/\"version\": \"[^\"]*\"/s//\"version\": \"$version\"/" "$openapi"
+replace_first "$openapi" '"version": "[^"]*"' "\"version\": \"$version\""
 
 echo "Version set to $version:"
 echo "  VERSION: $(cat VERSION)"

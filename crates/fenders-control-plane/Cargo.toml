@@ -28,7 +28,6 @@ libc = "0.2"
 url = "2"
 percent-encoding = "2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pemfile = "2"
 base64 = "0.22"
 ipnet = { version = "2", features = ["serde"] }
 aes-gcm = "0.10"
@@ -38,13 +37,10 @@ tempfile = "3"
 rcgen = { version = "0.13", features = ["x509-parser"] }
 time = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
-chrono-tz = "=0.10.4"
+jiff = { version = "=1.0.3", default-features = false, features = ["std", "tzdb-bundle-always", "perf-inline"] }
 # Auth0 profile claims may serialize updated_at as RFC 3339.
 
 [dev-dependencies]
-# The tests read the clock; the control plane asks the database the time.
-chrono = { version = "=0.4.45", default-features = false, features = ["std", "clock"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 tokio = { workspace = true, features = ["process", "test-util"] }
 fenders-component = { path = "../fenders-component" }

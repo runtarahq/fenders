@@ -8,8 +8,8 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
-User=fenders-control
-Group=fenders-control
+User=fenders-edge
+Group=fenders-edge
 # Holds STATE/edge.key, which `fenders-keys edge` writes from the control
 # plane's key: the run channel's derived key, not the encryption key.
 StateDirectory=fenders/edge
@@ -52,10 +52,16 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 

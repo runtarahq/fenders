@@ -79,6 +79,57 @@ fn fits_compiling(space: Space, floor: u64, writers: u64, cached: bool) -> bool 
     bytes.is_some_and(|n| space.bytes >= n)
         && files.is_some_and(|n| space.files.is_none_or(|available| available >= n))
 }
+/// Collects every PID currently running in any run, warm-shim, or compiler
+/// cgroup under `cgroup_root` (`cgroup.procs`, `shim/cgroup.procs`,
+/// `vm/cgroup.procs`).
+fn cgroup_producer_pids(cgroup_root: &Path) -> Result<std::collections::BTreeSet<i64>> {
+    let mut pids = std::collections::BTreeSet::new();
+    let entries = match fs::read_dir(cgroup_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(pids),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        for rel in ["cgroup.procs", "shim/cgroup.procs", "vm/cgroup.procs"] {
+            let procs = path.join(rel);
+            let text = match fs::read_to_string(&procs) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let pid = trimmed
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| Error::invalid("existing producer identity is unavailable"))?;
+                pids.insert(pid);
+            }
+        }
+    }
+    Ok(pids)
+}
+
+fn verify_existing_producers<F>(cgroup_root: &Path, mut verify: F) -> Result<()>
+where
+    F: FnMut(i64) -> Result<()>,
+{
+    for pid in cgroup_producer_pids(cgroup_root)? {
+        if process_identity(pid)?.is_some() {
+            verify(pid)?;
+        }
+    }
+    Ok(())
+}
+
 impl Node {
     pub fn with_state_quota(mut self, quota: crate::project_quota::ProjectQuota) -> Result<Self> {
         if !quota.contains(&self.state)? {
@@ -87,20 +138,10 @@ impl Node {
             ));
         }
         quota.remaining()?;
-        for status in self.list()? {
-            for field in ["worker_pid", "vmm_pid"] {
-                if status[field].is_null() {
-                    continue;
-                }
-                let pid = status[field]
-                    .as_i64()
-                    .filter(|p| *p > 0)
-                    .ok_or_else(|| Error::invalid("existing producer identity is unavailable"))?;
-                if process_identity(pid)?.is_some() {
-                    crate::project_quota::verify_producer_capabilities(pid)?;
-                }
-            }
-        }
+        verify_existing_producers(
+            &self.cgroup_root,
+            crate::project_quota::verify_producer_capabilities,
+        )?;
         self.state_quota = Some(quota);
         Ok(self)
     }
@@ -267,5 +308,39 @@ mod tests {
         assert!(reopened.with_disk_free_mib(63).is_err());
         let another = tempfile::tempdir().unwrap();
         assert!(node(another.path()).with_disk_free_mib(1_048_577).is_err());
+    }
+    #[test]
+    fn existing_producer_verification_scans_run_shim_and_vm_cgroups() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run-1");
+        fs::create_dir_all(run.join("shim")).unwrap();
+        fs::create_dir_all(run.join("vm")).unwrap();
+        let me = std::process::id() as i64;
+        fs::write(run.join("cgroup.procs"), format!("{me}\n")).unwrap();
+        fs::write(run.join("shim/cgroup.procs"), format!("{me}\n99999999\n")).unwrap();
+        fs::write(run.join("vm/cgroup.procs"), "88888888\n").unwrap();
+
+        let pids = cgroup_producer_pids(root.path()).unwrap();
+        assert!(pids.contains(&me));
+        assert!(pids.contains(&99_999_999));
+        assert!(pids.contains(&88_888_888));
+
+        let mut verified = Vec::new();
+        verify_existing_producers(root.path(), |pid| {
+            verified.push(pid);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(verified, vec![me]);
+
+        // A failing capability check must fail closed.
+        assert!(
+            verify_existing_producers(root.path(), |_| Err(Error::invalid("cap check failed")))
+                .is_err()
+        );
+
+        // Malformed cgroup.procs contents must fail closed.
+        fs::write(run.join("vm/cgroup.procs"), "not-a-pid\n").unwrap();
+        assert!(cgroup_producer_pids(root.path()).is_err());
     }
 }

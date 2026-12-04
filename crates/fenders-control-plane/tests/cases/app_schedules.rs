@@ -761,10 +761,8 @@ async fn schedule_test(l: &Lab, app: &str, key: &str, time: Option<String>) -> R
         )
         .await
 }
-fn instant(value: &Value) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(s(value))
-        .unwrap()
-        .with_timezone(&chrono::Utc)
+fn instant(value: &Value) -> jiff::Timestamp {
+    fenders_control_plane::schedule::parse_rfc3339(s(value)).unwrap()
 }
 
 #[tokio::test]
@@ -802,15 +800,16 @@ async fn command_runs_receive_their_trigger_context() {
         .await
         .unwrap()["schedule"]["occurrences"]
         .clone();
+    use fenders_control_plane::schedule::{format_rfc3339_secs_z, format_rfc3339_utc};
     let second = instant(&upcoming[1]["utc"]);
     let refused = [
-        second + chrono::Duration::seconds(30),
-        instant(&upcoming[4]["utc"]) + chrono::Duration::minutes(10),
-        second - chrono::Duration::days(31),
+        second + jiff::SignedDuration::from_secs(30),
+        instant(&upcoming[4]["utc"]) + jiff::SignedDuration::from_mins(10),
+        second - jiff::SignedDuration::from_hours(31 * 24),
     ];
     for time in refused {
         assert_eq!(
-            schedule_test(&l, &app, "refused", Some(time.to_rfc3339()))
+            schedule_test(&l, &app, "refused", Some(format_rfc3339_utc(time)))
                 .await
                 .unwrap_err()
                 .status,
@@ -819,14 +818,14 @@ async fn command_runs_receive_their_trigger_context() {
         );
     }
     // A past schedule time is sent as that tick would have been.
-    let past = second - chrono::Duration::days(1);
-    let chosen = past.to_rfc3339();
+    let past = second - jiff::SignedDuration::from_hours(24);
+    let chosen = format_rfc3339_utc(past);
     let op = schedule_test(&l, &app, "chosen", Some(chosen.clone()))
         .await
         .unwrap();
     // A valid upcoming time is accepted too; this app is now busy with the first run.
     assert_eq!(
-        schedule_test(&l, &app, "upcoming", Some(second.to_rfc3339()))
+        schedule_test(&l, &app, "upcoming", Some(format_rfc3339_utc(second)))
             .await
             .unwrap_err()
             .status,
@@ -838,7 +837,9 @@ async fn command_runs_receive_their_trigger_context() {
             &l,
             &app,
             "chosen",
-            Some((past + chrono::Duration::minutes(1)).to_rfc3339())
+            Some(format_rfc3339_utc(
+                past + jiff::SignedDuration::from_mins(1)
+            ))
         )
         .await
         .unwrap_err()
@@ -866,7 +867,7 @@ async fn command_runs_receive_their_trigger_context() {
     assert!(run["scheduled_at"].is_null());
     assert_eq!(
         run["context"],
-        json!({"trigger":"schedule","trigger_time":past.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),"run_id":op["resource_id"],"schedule":"* * * * *","schedule_timezone":"UTC"})
+        json!({"trigger":"schedule","trigger_time":format_rfc3339_secs_z(past),"run_id":op["resource_id"],"schedule":"* * * * *","schedule_timezone":"UTC"})
     );
     l.finish().await;
 }
@@ -1192,8 +1193,8 @@ async fn dst_previews_and_recovered_occurrence_identity_agree() {
         assert_eq!(rows.len(), expected.len(), "{name} persisted count");
         for (row, time) in rows.iter().zip(expected) {
             assert_eq!(
-                chrono::DateTime::parse_from_rfc3339(s(&row["at"])).unwrap(),
-                chrono::DateTime::parse_from_rfc3339(time).unwrap()
+                fenders_control_plane::schedule::parse_rfc3339(s(&row["at"])).unwrap(),
+                fenders_control_plane::schedule::parse_rfc3339(time).unwrap()
             );
             assert_eq!(row["admission"], "skipped");
             assert_eq!(row["reason"], "missed-deadline");

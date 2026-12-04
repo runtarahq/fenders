@@ -215,24 +215,9 @@ pub fn validate_boot(config: &Value) -> Result<()> {
     Ok(())
 }
 pub fn normalize_origin(origin: &Value) -> Result<String> {
-    let u = url::Url::parse(text(origin)?).map_err(|_| Error::invalid("invalid HTTP origin"))?;
-    if !matches!(u.scheme(), "http" | "https")
-        || u.host_str().is_none()
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.path() != "/"
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || u.host_str().unwrap().contains(':')
-    {
-        return Err(Error::invalid("invalid HTTP origin"));
-    }
-    Ok(format!(
-        "{}://{}:{}",
-        u.scheme(),
-        u.host_str().unwrap(),
-        u.port_or_known_default().unwrap()
-    ))
+    let parsed = fenders_egress::Origin::parse(text(origin)?)
+        .map_err(|_| Error::invalid("invalid HTTP origin"))?;
+    Ok(parsed.to_string())
 }
 /// A launch that asks for its guest's output to be kept (`output`): the
 /// environment variables whose values are masked in it, sorted, each a string
@@ -472,6 +457,8 @@ pub struct Node {
     runs: Mutex<std::collections::HashMap<String, shims::Run>>,
     /// The first of the uids runs drop to, one per live run.
     run_uid_base: u32,
+    /// Unprivileged uid/gid the confined compiler worker drops to when root.
+    compiler_uid: u32,
     /// Notified as a run the node started ends (its shim says so).
     endings: std::sync::Arc<tokio::sync::Notify>,
     /// Each live run's outbound totals, as its shim streams them.
@@ -529,6 +516,17 @@ static SPAWNING: Mutex<()> = Mutex::new(());
 /// ([`Node::with_local_destinations`]).
 static LOCAL_DESTINATIONS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// Enables or disables local (loopback / link-local) guest destinations for
+/// this process. Used by `fenders-shim` when invoked with `--local-destinations`.
+pub fn set_local_destinations(allowed: bool) {
+    LOCAL_DESTINATIONS.store(allowed, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this process allows local (loopback / link-local) guest destinations.
+pub fn local_destinations() -> bool {
+    LOCAL_DESTINATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A run's destination is another host. The node's own loopback services,
 /// the link-local range (a cloud's instance metadata among it), and the
 /// unspecified, multicast and broadcast addresses are refused here whatever
@@ -605,6 +603,53 @@ fn probe(command: &mut Command) -> Result<std::process::Output> {
         stderr: Vec::new(),
     })
 }
+/// Claims the inclusive UID range `[first, last]` inside a shared lock file
+/// using a Linux Open File Description (OFD) byte-range write lock so any two
+/// overlapping ranges — even with different `--run-uid-base` values — conflict
+/// cleanly and release automatically when the returned file handle drops.
+fn lock_run_uid_range(path: &Path, first: u32, last: u32) -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    if last < first {
+        return Err(Error::invalid("invalid run uid range"));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        // Linux F_OFD_SETLK (37) binds the byte-range lock to this open file
+        // description rather than the process, so overlapping claims both across
+        // processes and within one process fail with EAGAIN/EACCES.
+        const F_OFD_SETLK: libc::c_int = 37;
+        let lock = libc::flock {
+            l_type: libc::F_WRLCK as libc::c_short,
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: i64::from(first),
+            l_len: i64::from(last) - i64::from(first) + 1,
+            l_pid: 0,
+        };
+        if unsafe { libc::fcntl(file.as_raw_fd(), F_OFD_SETLK, &lock) } != 0 {
+            return Err(Error::invalid(
+                "another node on this host already claims an overlapping run uid range",
+            ));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::invalid(
+                "another node on this host already claims an overlapping run uid range",
+            ));
+        }
+    }
+    Ok(file)
+}
+
 impl Node {
     /// A node over `root` with no runtime, for tests of its caches and
     /// admission.
@@ -633,6 +678,7 @@ impl Node {
             children: Mutex::new(vec![]),
             runs: Mutex::default(),
             run_uid_base: 600_000,
+            compiler_uid: 599_999,
             endings: Default::default(),
             meters: Default::default(),
             creating: Default::default(),
@@ -731,6 +777,7 @@ impl Node {
             children: Mutex::new(Vec::new()),
             runs: Mutex::default(),
             run_uid_base: 600_000,
+            compiler_uid: 599_999,
             endings: Default::default(),
             meters: Default::default(),
             creating: Default::default(),
@@ -778,24 +825,48 @@ impl Node {
     /// signal each other.
     pub fn with_run_uids(mut self, base: u32) -> Result<Self> {
         let last = run_uid_span(base, self.max_instances)?;
-        for (file, ranged) in [("/etc/passwd", false), ("/etc/subuid", true)] {
+        let compiler_uid = base
+            .checked_sub(1)
+            .filter(|&u| u >= 65_536)
+            .ok_or_else(|| {
+                Error::invalid("run uid base leaves no unprivileged uid for the compiler")
+            })?;
+        for (file, ranged) in [
+            ("/etc/passwd", false),
+            ("/etc/group", false),
+            ("/etc/subuid", true),
+            ("/etc/subgid", true),
+        ] {
             let Ok(text) = fs::read_to_string(file) else {
                 continue;
             };
-            if uids_taken(&text, ranged, base, last) {
+            if uids_taken(&text, ranged, compiler_uid, last) {
                 return Err(Error::invalid(
-                    "run uids overlap an account or a subordinate uid range of this host: choose another --run-uid-base",
+                    "run or compiler uids overlap an account or a subordinate id range of this host: choose another --run-uid-base",
                 ));
             }
         }
         if unsafe { libc::geteuid() } == 0 {
-            self.run_uid_lock = Some(
-                flock(Path::new(&format!("/run/fenders-run-uids-{base}.lock"))).map_err(|_| {
-                    Error::invalid("another node on this host runs from the same --run-uid-base")
-                })?,
-            );
+            self.run_uid_lock = Some(lock_run_uid_range(
+                Path::new("/run/fenders-run-uids.lock"),
+                compiler_uid,
+                last,
+            )?);
         }
         self.run_uid_base = base;
+        self.compiler_uid = compiler_uid;
+        Ok(self)
+    }
+    /// Sets an explicit unprivileged uid/gid for the confined compiler worker,
+    /// disjoint from root and this node's run uid span.
+    pub fn with_compiler_uid(mut self, uid: u32) -> Result<Self> {
+        let last = run_uid_span(self.run_uid_base, self.max_instances)?;
+        if uid == 0 || (self.run_uid_base..=last).contains(&uid) {
+            return Err(Error::invalid(
+                "compiler uid must be non-root and disjoint from the run uid range",
+            ));
+        }
+        self.compiler_uid = uid;
         Ok(self)
     }
     /// Keeps `runs` warm shims for each artifact and guest configuration a
@@ -935,6 +1006,7 @@ impl Node {
             }
             let mut worker = Command::new(std::env::current_exe()?);
             worker.env_clear();
+            worker.env("FENDERS_COMPILER_UID", self.compiler_uid.to_string());
             if let Some(store) = &store {
                 worker.env("FENDERS_COMPILE_CACHE", store);
                 for (var, name) in compile_cache::RECORDS {
@@ -1011,9 +1083,12 @@ impl Node {
             if let Some(store) = &store {
                 let mut merge = compile_cache::Merge::default();
                 for (_, name) in compile_cache::RECORDS {
-                    if let Err(e) =
-                        compile_cache::store_records(store, &stage.join(name), &mut merge)
-                    {
+                    if let Err(e) = compile_cache::store_records(
+                        store,
+                        &stage.join(name),
+                        &mut merge,
+                        Some(self.compiler_uid),
+                    ) {
                         tracing::warn!(error = %e.message, "compile cache not updated");
                     }
                 }
@@ -1126,6 +1201,17 @@ mod tests {
         assert_eq!(run_uid_span(700_000, 16).unwrap(), 700_049);
         assert!(run_uid_span(1000, 16).is_err());
         assert!(run_uid_span(u32::MAX - 10, 16).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::for_tests(dir.path()).with_run_uids(700_000).unwrap();
+        assert_eq!(node.compiler_uid, 699_999);
+        assert!(node.with_compiler_uid(0).is_err());
+        let node = Node::for_tests(dir.path()).with_run_uids(700_000).unwrap();
+        assert!(node.with_compiler_uid(700_000).is_err());
+        let node = Node::for_tests(dir.path()).with_run_uids(700_000).unwrap();
+        assert_eq!(
+            node.with_compiler_uid(750_000).unwrap().compiler_uid,
+            750_000
+        );
     }
 
     #[test]
@@ -1429,5 +1515,43 @@ mod destination_tests {
         ] {
             assert!(!local(ip), "{ip}");
         }
+    }
+
+    #[test]
+    fn normalize_origin_matches_egress_origin_parser() {
+        use serde_json::json;
+        assert_eq!(
+            super::normalize_origin(&json!("https://API.EXAMPLE.COM")).unwrap(),
+            "https://api.example.com:443"
+        );
+        assert_eq!(
+            super::normalize_origin(&json!("http://fenders.internal")).unwrap(),
+            "http://fenders.internal:80"
+        );
+        for bad in [
+            "https://example.com.",
+            "https://example.com.:443",
+            "https://0177.0.0.1:443",
+            "https://2130706433:443",
+            "ftp://example.com:21",
+        ] {
+            assert!(super::normalize_origin(&json!(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn run_uid_range_lock_rejects_overlapping_bases_and_allows_disjoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("fenders-run-uids.lock");
+        let first = super::lock_run_uid_range(&lock_path, 599_999, 600_255).unwrap();
+        // Different base whose span overlaps [599_999..=600_255] must fail.
+        assert!(super::lock_run_uid_range(&lock_path, 600_100, 600_355).is_err());
+        // Adjacent disjoint range must succeed.
+        let second = super::lock_run_uid_range(&lock_path, 600_256, 600_512).unwrap();
+        drop(first);
+        // Once released, the first range can be claimed again.
+        let _reclaimed = super::lock_run_uid_range(&lock_path, 599_999, 600_255).unwrap();
+        drop(second);
     }
 }

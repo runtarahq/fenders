@@ -37,14 +37,13 @@ pub fn run_context(value: &Value) -> Result<Value> {
         if scheduled { SCHEDULE } else { &SCHEDULE[..3] },
     )
     .map_err(|_| invalid())?;
-    let time = chrono::DateTime::parse_from_rfc3339(text(&value["trigger_time"])?)
-        .map_err(|_| invalid())?
-        .with_timezone(&chrono::Utc);
+    let time =
+        crate::schedule::parse_rfc3339(text(&value["trigger_time"])?).map_err(|_| invalid())?;
     let run = text(&value["run_id"])?;
     identity(run).map_err(|_| invalid())?;
     let mut out = json!({
         "trigger": value["trigger"],
-        "trigger_time": time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "trigger_time": crate::schedule::format_rfc3339_secs_z(time),
         "run_id": run,
     });
     if scheduled {
@@ -53,7 +52,7 @@ pub fn run_context(value: &Value) -> Result<Value> {
             text(&value["schedule_timezone"])?,
         )?;
         out["schedule"] = json!(schedule.expression);
-        out["schedule_timezone"] = json!(schedule.timezone.name());
+        out["schedule_timezone"] = json!(schedule.timezone_name());
     }
     Ok(out)
 }

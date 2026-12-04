@@ -41,6 +41,7 @@ pub enum AppTriggerFilter {
 #[serde(deny_unknown_fields)]
 pub struct VersionPage {
     pub before: Option<i64>,
+    pub limit: Option<i64>,
 }
 
 pub struct AppSubmission<'a> {
@@ -491,7 +492,7 @@ impl Store {
         let mut tx = self.transaction(false, false).await?;
         Self::project(&mut tx, p, tenant, project, false).await?;
         let cursor = if let Some(before) = page.before {
-            identity(&before)?;
+            identity(&before).map_err(|_| Error::invalid("invalid page cursor"))?;
             one(
                 &mut tx,
                 "SELECT id,created FROM apps WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
@@ -531,15 +532,45 @@ impl Store {
         app: &str,
         before: Option<i64>,
     ) -> Result<Value> {
-        if before.is_some_and(|v| v < 1) {
+        self.app_version_page(
+            p,
+            tenant,
+            project,
+            app,
+            VersionPage {
+                before,
+                limit: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn app_version_page(
+        &self,
+        p: &Principal,
+        tenant: &str,
+        project: &str,
+        app: &str,
+        page: VersionPage,
+    ) -> Result<Value> {
+        if page.before.is_some_and(|v| v < 1) {
             return Err(Error::invalid("version cursor must be positive"));
+        }
+        let limit = page.limit.unwrap_or(100);
+        if !(1..=100).contains(&limit) {
+            return Err(Error::invalid("page limit must be between 1 and 100"));
         }
         let mut tx = self.transaction(false, false).await?;
         Self::project(&mut tx, p, tenant, project, false).await?;
         Self::app_row(&mut tx, tenant, project, app).await?;
-        let mut items = rows(&mut tx,&format!("{VERSION_ROW} AND ($4::bigint IS NULL OR v.number<$4::bigint) ORDER BY v.number DESC LIMIT 101"),args![tenant,project,app,before]).await?;
-        let more = items.len() > 100;
-        items.truncate(100);
+        let mut items = rows(
+            &mut tx,
+            &format!("{VERSION_ROW} AND ($4::bigint IS NULL OR v.number<$4::bigint) ORDER BY v.number DESC LIMIT $5"),
+            args![tenant, project, app, page.before, limit + 1],
+        )
+        .await?;
+        let more = items.len() > limit as usize;
+        items.truncate(limit as usize);
         items.iter_mut().for_each(last_release);
         // A cursor is text, whatever it is made of: here, a version's number.
         let next = if more {

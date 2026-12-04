@@ -65,23 +65,29 @@ launch, probe, env_file = sys.argv[1:]
 pairs = [socket.socketpair() for _ in range(3)]
 hold_read, hold_write = os.pipe()
 meter_read, meter_write = os.pipe()
+component = open(probe, "rb")
 names = ["FENDERS_CONTROL_FD", "FENDERS_INGRESS_FD", "FENDERS_HOST_ORIGIN_FD"]
 env = {name: str(pair[0].fileno()) for name, pair in zip(names, pairs)}
 env.update(FENDERS_HOLD_FD=str(hold_read), FENDERS_METER_FD=str(meter_write), FENDERS_LIFETIME_SECONDS="20")
-given = [pair[0].fileno() for pair in pairs] + [hold_read, meter_write]
-child = subprocess.Popen([launch, probe, probe, env_file], env=env, pass_fds=given,
+given = [pair[0].fileno() for pair in pairs] + [hold_read, meter_write, component.fileno()]
+child = subprocess.Popen([launch, probe, f"fd:{component.fileno()}", env_file], env=env, pass_fds=given,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
     time.sleep(1.0)
     assert child.poll() is None, "the launcher did not stay up"
     kept = []
+    kvm_kept = []
     for fd in sorted(map(int, os.listdir(f"/proc/{child.pid}/fd"))):
         if fd <= 2:
             continue
+        target = os.readlink(f"/proc/{child.pid}/fd/{fd}")
+        if target in ("/dev/kvm", "anon_inode:kvm-vm"):
+            kvm_kept.append((fd, target))
         flags = next(int(line.split()[1], 8) for line in open(f"/proc/{child.pid}/fdinfo/{fd}") if line.startswith("flags:"))
         if not flags & 0o2000000:
-            kept.append((fd, os.readlink(f"/proc/{child.pid}/fd/{fd}")))
+            kept.append((fd, target))
     assert not kept, f"descriptors that would survive an exec: {kept}"
+    assert not kvm_kept, f"KVM/VM descriptors still open while running: {kvm_kept}"
     assert set(given) <= set(map(int, os.listdir(f"/proc/{child.pid}/fd"))), "an inherited descriptor is gone"
     # Every thread, the guest's among them, runs under two filters: the
     # launcher's own is on all of them.

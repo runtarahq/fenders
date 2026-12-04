@@ -118,16 +118,17 @@ async fn a_lease_charged_as_a_dead_sessions_is_taken_again_by_a_session_that_liv
     l.store.schedule().await.unwrap();
     // All of the lease is used, as far as anyone knows.
     assert_eq!(written(&l).await, (0, LEAST, 0));
-    // The flush writes the 300 it knows were used and finds no lease to
-    // take them off: it holds nothing, and the next request takes a new
-    // lease.
+    // The flush reconciles its leases, sees its row is gone, counts the
+    // request without double-charging the 300 bytes already billed
+    // conservatively, drops the lease in memory, and the next request takes
+    // a fresh lease.
     l.store.flush_gateway().await.unwrap();
     assert_eq!(l.store.gateway.budgets.holds(&key), Some((0, 0, 0)));
-    assert_eq!(written(&l).await, (0, LEAST + 300, 1));
+    assert_eq!(written(&l).await, (0, LEAST, 1));
     let (_, next) = l.store.ingress_start(&host, 0).await.unwrap();
     l.store.ingress_finish(&next, Some(0)).await.unwrap();
     assert_eq!(l.store.gateway.budgets.holds(&key), Some((LEAST, 0, 0)));
-    assert_eq!(written(&l).await, (LEAST, LEAST + 300, 1));
+    assert_eq!(written(&l).await, (LEAST, LEAST, 1));
     let conservative: i64 =
         sqlx::query_scalar("SELECT sum(conservative_bytes)::bigint FROM traffic_usage")
             .fetch_one(&l.store.pool)
@@ -287,5 +288,93 @@ async fn a_request_is_admitted_while_a_block_of_the_allowance_is_left() {
         l.store.ingress_start(&host, 0).await.unwrap_err().status,
         StatusCode::TOO_MANY_REQUESTS
     );
+    l.finish().await;
+}
+
+/// Even when a reaped session has no new `used` bytes to flush, flushing still
+/// reconciles all held in-memory leases against `gateway_transfer_leases` and
+/// drops the lost lease so subsequent traffic cannot overshoot the allowance.
+#[tokio::test]
+async fn expired_session_with_no_used_bytes_loses_held_lease_on_flush() {
+    let l = Lab::new().await;
+    let (host, key) = serving(&l).await;
+    sqlx::query("UPDATE tenants SET transfer_bytes=$2 WHERE id=$1")
+        .bind(&l.tenant)
+        .bind(LEAST)
+        .execute(&l.store.pool)
+        .await
+        .unwrap();
+    let (_, req) = l.store.ingress_start(&host, 0).await.unwrap();
+    l.store.ingress_finish(&req, Some(100)).await.unwrap();
+    l.store.flush_gateway().await.unwrap();
+    assert_eq!(written(&l).await, (LEAST - 100, 100, 1));
+    // Session goes stale with no further requests (0 used bytes pending).
+    sqlx::query("UPDATE gateway_sessions SET seen=seen-interval '1 minute'")
+        .execute(&l.store.pool)
+        .await
+        .unwrap();
+    l.store.schedule().await.unwrap();
+    // Entire allowance (100 exact + LEAST-100 conservative = LEAST) is now used.
+    assert_eq!(written(&l).await, (0, LEAST, 1));
+    // Flushing with 0 pending used bytes must still detect the lost lease.
+    l.store.flush_gateway().await.unwrap();
+    assert_eq!(l.store.gateway.budgets.holds(&key), Some((0, 0, 0)));
+    // Because the full allowance is exhausted, a new request must be refused.
+    assert_eq!(
+        l.store.ingress_start(&host, 0).await.unwrap_err().status,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    l.finish().await;
+}
+
+/// Answering a lease recall while traffic was drawn in the same flush window
+/// must not immediately re-lease bytes for that tenant in the same transaction.
+#[tokio::test]
+async fn recalled_lease_is_not_re_leased_in_the_same_flush() {
+    let l = Lab::new().await;
+    let (host, key) = serving(&l).await;
+    let (_, req) = l.store.ingress_start(&host, 0).await.unwrap();
+    l.store.ingress_finish(&req, Some(200)).await.unwrap();
+    // Simulate another process recalling this session's lease while traffic
+    // was active in the current flush window (so `drawn > 0`).
+    sqlx::query("UPDATE gateway_transfer_leases SET recalled=true WHERE tenant_id=$1")
+        .bind(&l.tenant)
+        .execute(&l.store.pool)
+        .await
+        .unwrap();
+    l.store.flush_gateway().await.unwrap();
+    assert_eq!(
+        written(&l).await,
+        (0, 200, 1),
+        "recalled lease must stay at 0 held_bytes rather than re-leasing in the same flush"
+    );
+    assert_eq!(l.store.gateway.budgets.holds(&key), Some((0, 0, 0)));
+    l.finish().await;
+}
+
+/// When concurrency is exhausted while per-minute rate still has room,
+/// admission must refuse immediately instead of stalling 2 seconds in `grow_share`.
+#[tokio::test]
+async fn grow_share_refuses_promptly_when_concurrency_is_exhausted_with_rate_room() {
+    let l = Lab::new().await;
+    let (host, _) = serving(&l).await;
+    sqlx::query(
+        "UPDATE tenants SET http_concurrent_requests=1, http_requests_per_minute=60 WHERE id=$1",
+    )
+    .bind(&l.tenant)
+    .execute(&l.store.pool)
+    .await
+    .unwrap();
+    // Prime the gate and occupy the single concurrent slot.
+    let (_, first) = l.store.ingress_start(&host, 0).await.unwrap();
+    let started = std::time::Instant::now();
+    let err = l.store.ingress_start(&host, 0).await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "expected prompt refusal when concurrency room is 0, waited {elapsed:?}"
+    );
+    l.store.ingress_finish(&first, Some(0)).await.unwrap();
     l.finish().await;
 }

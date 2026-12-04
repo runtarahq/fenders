@@ -12,7 +12,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use rustls::{
     RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
 use serde_json::Value;
 use std::{path::Path, sync::Arc, time::Duration};
@@ -25,13 +25,14 @@ impl Drop for Driver {
 }
 
 fn certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(path)?))
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(Into::into)
+    CertificateDer::pem_file_iter(path)
+        .map_err(|_| Error::invalid("invalid TLS certificate file"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::invalid("invalid TLS certificate"))
 }
 fn private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-    rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(path)?))?
-        .ok_or_else(|| Error::invalid("missing TLS private key"))
+    PrivateKeyDer::from_pem_file(path)
+        .map_err(|_| Error::invalid("missing or invalid TLS private key"))
 }
 fn roots(path: &Path) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();

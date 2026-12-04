@@ -79,8 +79,9 @@ impl Stop {
 /// A head as it is sent before a body: its length, then the head as JSON.
 pub fn head_frame(head: &Value) -> Bytes {
     let head = head.to_string();
+    let len = u32::try_from(head.len()).expect("HTTP head exceeds u32 frame limit");
     let mut out = Vec::with_capacity(4 + head.len());
-    out.extend_from_slice(&(head.len() as u32).to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(head.as_bytes());
     out.into()
 }
@@ -398,6 +399,7 @@ pub async fn serve(
     // until then nothing is asked for on its behalf.
     stream.readable().await.ok()?;
     let (guest, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .max_header_list_size(MAX_HEAD as u32)
         .handshake::<_, Stream>(TokioIo::new(stream))
         .await
         .ok()?;

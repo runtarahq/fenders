@@ -555,4 +555,16 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn embedding_node_doc_spec_example_parses() {
+        let doc = include_str!("../../../docs/EMBEDDING-NODE.md");
+        let start = doc
+            .find("```json\n")
+            .expect("EMBEDDING-NODE.md must contain a json spec block")
+            + "```json\n".len();
+        let end = start + doc[start..].find("\n```").unwrap();
+        let example = &doc[start..end];
+        Spec::parse(example.as_bytes()).expect("EMBEDDING-NODE.md spec example must parse");
+    }
 }

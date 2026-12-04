@@ -31,6 +31,7 @@ static const char *network_budget_command(char *command) {
         network_budget_revision=next_revision;network_budget_deadline=next_deadline;
         network_budget_ceiling=next_ceiling;
         if(next_deadline>now)network_budget_authorized=1;
+        network_changed_ready();
         pthread_cond_broadcast(&network_changed);
     }
     pthread_mutex_unlock(&fd_lock);return error;

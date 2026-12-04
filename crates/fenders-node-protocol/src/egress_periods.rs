@@ -4,21 +4,24 @@ use crate::{
     error::{Error, Result},
     value::*,
 };
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use jiff::{Timestamp, civil::Date, tz::Offset};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 pub fn invalid() -> Error {
     Error::invalid("invalid monthly egress measurement")
 }
-pub fn month(date: NaiveDate) -> i32 {
-    date.year() * 12 + date.month() as i32
+pub fn month(date: Date) -> i32 {
+    i32::from(date.year()) * 12 + i32::from(date.month())
 }
-pub fn observed(value: &Value) -> Result<DateTime<Utc>> {
-    DateTime::from_timestamp(value["observed"].as_f64().ok_or_else(invalid)? as i64, 0)
-        .ok_or_else(invalid)
+pub fn observed(value: &Value) -> Result<Timestamp> {
+    let raw = value["observed"].as_f64().ok_or_else(invalid)?;
+    if !raw.is_finite() {
+        return Err(invalid());
+    }
+    Timestamp::from_second(raw as i64).map_err(|_| invalid())
 }
-pub fn periods(value: &Value) -> Result<BTreeMap<NaiveDate, u64>> {
+pub fn periods(value: &Value) -> Result<BTreeMap<Date, u64>> {
     let entries = value["periods"]
         .as_array()
         .filter(|p| p.len() <= 24)
@@ -27,11 +30,8 @@ pub fn periods(value: &Value) -> Result<BTreeMap<NaiveDate, u64>> {
     for entry in entries {
         fields(entry, &["period", "bytes"], &["period", "bytes"])?;
         let text = entry["period"].as_str().ok_or_else(invalid)?;
-        let date = NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| invalid())?;
-        if date.day() != 1
-            || !(1970..=9999).contains(&date.year())
-            || date.format("%Y-%m-%d").to_string() != text
-        {
+        let date = Date::strptime("%Y-%m-%d", text).map_err(|_| invalid())?;
+        if date.day() != 1 || !(1970..=9999).contains(&date.year()) || date.to_string() != text {
             return Err(invalid());
         }
         if result
@@ -88,7 +88,7 @@ pub fn validate(value: &Value, state: &str, boot: &str) -> Result<()> {
     }
     if let (Some(first), Some(last)) = (entries.keys().next(), entries.keys().next_back())
         && (month(*last) - month(*first) >= 24
-            || month(*last) > month(observed(value)?.date_naive()))
+            || month(*last) > month(Offset::UTC.to_datetime(observed(value)?).date()))
     {
         return Err(invalid());
     }

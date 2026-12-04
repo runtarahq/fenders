@@ -30,6 +30,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// The largest head read from a run channel call.
 const MAX_HEAD: usize = 64 * 1024;
+/// How long reading a message head may take before failing closed.
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A request on its way to an app, or an app's answer: the head (`{id,
 /// method, path, headers}`, or `{status, headers}` or `{error}`) and the
@@ -57,25 +59,35 @@ pub fn head_frame(head: &Value) -> Bytes {
 }
 
 /// Reads a message's head from the start of `body`: the head, and what was
-/// read past it. `None` when the body does not start with a head.
+/// read past it. `None` when the body does not start with a head or stalls
+/// beyond [`HEAD_TIMEOUT`].
 pub async fn read_head(body: &mut Body) -> Option<(Value, Bytes)> {
-    let mut read = Vec::new();
-    loop {
-        if read.len() >= 4 {
-            let length = u32::from_be_bytes(read[..4].try_into().ok()?) as usize;
-            if length > MAX_HEAD {
-                return None;
+    read_head_within(body, HEAD_TIMEOUT).await
+}
+
+/// Reads a message's head from the start of `body` within `within`.
+pub async fn read_head_within(body: &mut Body, within: Duration) -> Option<(Value, Bytes)> {
+    tokio::time::timeout(within, async {
+        let mut read = Vec::new();
+        loop {
+            if read.len() >= 4 {
+                let length = u32::from_be_bytes(read[..4].try_into().ok()?) as usize;
+                if length > MAX_HEAD {
+                    return None;
+                }
+                if read.len() >= 4 + length {
+                    let head = serde_json::from_slice(&read[4..4 + length]).ok()?;
+                    return Some((head, Bytes::copy_from_slice(&read[4 + length..])));
+                }
             }
-            if read.len() >= 4 + length {
-                let head = serde_json::from_slice(&read[4..4 + length]).ok()?;
-                return Some((head, Bytes::copy_from_slice(&read[4 + length..])));
+            match body.frame().await?.ok()?.into_data() {
+                Ok(data) => read.extend_from_slice(&data),
+                Err(_) => continue,
             }
         }
-        match body.frame().await?.ok()?.into_data() {
-            Ok(data) => read.extend_from_slice(&data),
-            Err(_) => continue,
-        }
-    }
+    })
+    .await
+    .ok()?
 }
 
 /// Bytes, then a body.
@@ -107,8 +119,23 @@ impl http_body::Body for Prefixed {
     }
 }
 
+/// Handle that terminates a [`pipe_abortable`] stream with an error so a
+/// truncated body never looks like a clean EOF to its reader.
+#[derive(Clone)]
+pub struct PipeAbort(Arc<std::sync::atomic::AtomicBool>);
+
+impl PipeAbort {
+    pub fn abort(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The receiving end of a [`pipe`], as a body.
-struct Piped(mpsc::Receiver<Result<Bytes, BoxError>>);
+struct Piped {
+    rx: mpsc::Receiver<Result<Bytes, BoxError>>,
+    aborted: Arc<std::sync::atomic::AtomicBool>,
+    failed: bool,
+}
 
 impl http_body::Body for Piped {
     type Data = Bytes;
@@ -117,17 +144,49 @@ impl http_body::Body for Piped {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        self.0
-            .poll_recv(cx)
-            .map(|next| next.map(|chunk| chunk.map(Frame::data)))
+        if self.failed {
+            return Poll::Ready(None);
+        }
+        if self.aborted.load(std::sync::atomic::Ordering::Acquire) {
+            self.failed = true;
+            self.rx.close();
+            return Poll::Ready(Some(Err("the body was cut short".into())));
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(chunk.map(Frame::data))),
+            Poll::Ready(None) => {
+                if self.aborted.load(std::sync::atomic::Ordering::Acquire) {
+                    self.failed = true;
+                    return Poll::Ready(Some(Err("the body was cut short".into())));
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
 /// A body fed through a bounded channel: a few chunks are held at most, so
 /// whoever feeds it goes no faster than whoever reads it.
 pub fn pipe() -> (mpsc::Sender<Result<Bytes, BoxError>>, Body) {
+    let (tx, body, _) = pipe_abortable();
+    (tx, body)
+}
+
+/// Like [`pipe`], returning an abort handle that forces an error on the reader
+/// before the sender is dropped (e.g., when a stream lifetime limit fires).
+pub fn pipe_abortable() -> (mpsc::Sender<Result<Bytes, BoxError>>, Body, PipeAbort) {
     let (tx, rx) = mpsc::channel(8);
-    (tx, Body::new(Piped(rx)))
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (
+        tx,
+        Body::new(Piped {
+            rx,
+            aborted: aborted.clone(),
+            failed: false,
+        }),
+        PipeAbort(aborted),
+    )
 }
 
 /// Why a body stopped being passed on before its end.
@@ -157,12 +216,18 @@ where
 {
     let mut passed = 0u64;
     let cut = loop {
-        let next = match idle {
-            Some(idle) => match tokio::time::timeout(idle, source.frame()).await {
-                Ok(next) => next,
-                Err(_) => break Some(Cut::Broken),
+        let next = tokio::select! {
+            biased;
+            _ = tx.closed() => break Some(Cut::Unread),
+            frame = async {
+                match idle {
+                    Some(idle) => tokio::time::timeout(idle, source.frame()).await.ok(),
+                    None => Some(source.frame().await),
+                }
+            } => match frame {
+                Some(next) => next,
+                None => break Some(Cut::Broken),
             },
-            None => source.frame().await,
         };
         let data = match next {
             None => break None,
@@ -373,13 +438,28 @@ impl Exchange {
         if let Ok(frame) = tokio::time::timeout(take_within, &mut answered).await {
             return frame.map_or(Offer::Lost, Offer::Answered);
         }
-        if !self
-            .lock()
-            .out
-            .get(id)
-            .is_some_and(|out| out.taker.is_some())
         {
-            return Offer::NotTaken;
+            let mut inner = self.lock();
+            match inner.out.get(id) {
+                Some(out) if out.taker.is_some() => {}
+                Some(_) => {
+                    // Atomically withdraw under the same lock so no concurrent
+                    // `next()` can pop the request before `_withdraw` drops.
+                    inner.out.remove(id);
+                    if let Some(queue) = inner.queues.get_mut(key) {
+                        queue.requests.retain(|(queued, ..)| queued != id);
+                    }
+                    return Offer::NotTaken;
+                }
+                None => {
+                    // Removed from `out` by a concurrent `respond()` or `close()`:
+                    // check if an answer already landed in `answered`.
+                    return match answered.try_recv() {
+                        Ok(frame) => Offer::Answered(frame),
+                        Err(_) => Offer::Lost,
+                    };
+                }
+            }
         }
         match tokio::time::timeout(answer_within, answered).await {
             Ok(Ok(frame)) => Offer::Answered(frame),
@@ -692,11 +772,11 @@ mod tests {
         assert!(axum::body::to_bytes(piped, 100).await.is_err());
         assert_eq!(pumped.await.unwrap(), (5, Some(Cut::Broken)));
 
-        // The reader went away: the pump stops.
+        // The reader went away: the pump stops before admitting bytes to a dead reader.
         let (tx, piped) = pipe();
         drop(piped);
         let cut = pump(Body::from("x"), tx, None, |_| async { true }).await;
-        assert_eq!(cut, (1, Some(Cut::Unread)));
+        assert_eq!(cut, (0, Some(Cut::Unread)));
     }
 
     #[tokio::test(start_paused = true)]
@@ -916,5 +996,90 @@ mod tests {
         assert!(exchange.ready("e1"));
         std::thread::sleep(Duration::from_millis(1));
         assert!(!exchange.ready("other"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_head_times_out_on_stalled_body() {
+        let (tx, mut body) = pipe();
+        tx.send(Ok(Bytes::from_static(&[0, 0, 0]))).await.unwrap();
+        let res = read_head_within(&mut body, Duration::from_millis(50)).await;
+        assert!(res.is_none(), "stalled partial head must time out");
+        drop(tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pump_exits_promptly_when_receiver_drops_during_source_stall() {
+        let (_src_tx, src_body) = pipe();
+        let (dst_tx, dst_body) = pipe();
+        let pumping = tokio::spawn(pump(src_body, dst_tx, None, |_| async { true }));
+        tokio::task::yield_now().await;
+        // Receiver disappears while source never sends another frame.
+        drop(dst_body);
+        let (passed, cut) = tokio::time::timeout(Duration::from_secs(1), pumping)
+            .await
+            .expect("pump must not hang after receiver drops")
+            .unwrap();
+        assert_eq!(passed, 0);
+        assert_eq!(cut, Some(Cut::Unread));
+    }
+
+    #[tokio::test]
+    async fn pipe_abortable_signals_error_instead_of_clean_eof() {
+        let (tx, body, abort) = pipe_abortable();
+        tx.send(Ok(Bytes::from_static(b"partial"))).await.unwrap();
+        abort.abort();
+        drop(tx);
+        let collected = body.collect().await;
+        assert!(
+            collected.is_err(),
+            "aborted pipe must fail with error, never clean EOF"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offer_timeout_never_misreports_taken_or_answered_request_as_not_taken() {
+        let exchange = Arc::new(Exchange::default());
+        for i in 0..200 {
+            let id = format!("race-{i}");
+            let ex_taker = exchange.clone();
+            let id_taker = id.clone();
+            let taker = tokio::spawn(async move {
+                if let Some(msg) = ex_taker
+                    .next("app", "taker", Duration::from_millis(2))
+                    .await
+                {
+                    assert_eq!(msg.head["id"], id_taker);
+                    let _ = ex_taker.respond("taker", &id_taker, message(b"ok"));
+                    ex_taker.finished("taker", &id_taker);
+                    true
+                } else {
+                    false
+                }
+            });
+            let offered = exchange
+                .offer(
+                    "app",
+                    &id,
+                    Message {
+                        head: json!({"id": id}),
+                        body: Body::empty(),
+                    },
+                    Duration::from_micros(50),
+                    Duration::from_millis(50),
+                )
+                .await;
+            let was_taken = taker.await.unwrap();
+            if was_taken {
+                assert!(
+                    !matches!(offered, Offer::NotTaken),
+                    "iteration {i}: taken request must never be reported as Offer::NotTaken"
+                );
+            } else {
+                assert!(
+                    matches!(offered, Offer::NotTaken),
+                    "iteration {i}: untaken request must be reported as Offer::NotTaken"
+                );
+            }
+        }
     }
 }

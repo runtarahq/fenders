@@ -144,17 +144,18 @@ impl Relay {
 
     async fn forward(&self, request: Request<Incoming>) -> Response<Answer> {
         let (parts, body) = request.into_parts();
-        let path = parts
+        let raw = parts
             .uri
             .path_and_query()
             .map_or("/", |p| p.as_str())
             .to_owned();
-        if fenders_node::host_origin::confined(&path).is_err() {
+        let Ok((decoded_path, path)) = fenders_node::host_origin::confined(&raw) else {
             return status(StatusCode::BAD_REQUEST);
-        }
+        };
         // The guest speaks to its run channel with the run's credential, and
-        // some of what that credential opens is the shim's alone.
-        if !guest_may(self.guest, &parts.method, parts.uri.path()) {
+        // some of what that credential opens is the shim's alone. Check the
+        // decoded path so percent-encoding cannot bypass the filter.
+        if !guest_may(self.guest, &parts.method, &decoded_path) {
             return status(StatusCode::FORBIDDEN);
         }
         // Held whole, so a call that could not be sent can be sent again.
@@ -162,7 +163,7 @@ impl Relay {
             return status(StatusCode::PAYLOAD_TOO_LARGE);
         };
         let body = body.to_bytes();
-        let outcome = parts.method == Method::POST && parts.uri.path() == OUTCOME_PATH;
+        let outcome = parts.method == Method::POST && decoded_path == OUTCOME_PATH;
         let mut headers = filtered(&parts.headers);
         if let Some(trace) = &self.trace_id {
             headers.insert(HeaderName::from_static(TRACE_HEADER), trace.clone());
@@ -227,6 +228,7 @@ pub async fn serve(stream: tokio::net::UnixStream, relay: Arc<Relay>, concurrenc
     });
     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
         .max_concurrent_streams(concurrency as u32)
+        .max_header_list_size(64 * 1024)
         .serve_connection(TokioIo::new(stream), service)
         .await;
 }
@@ -443,6 +445,27 @@ mod tests {
         for method in [Method::CONNECT, Method::TRACE, Method::OPTIONS] {
             assert!(!guest_method(&method));
         }
+    }
+
+    #[tokio::test]
+    async fn encoded_and_duplicate_slash_paths_cannot_bypass_shims_own() {
+        let (channel, served) = endpoint(&[b"h2", b"http/1.1"], Default::default()).await;
+        let mut guest = guest(relay(&channel)).await;
+        for forbidden in [
+            "/v1/run/%65gress",
+            "/v1/run/%6futput",
+            "/v1/run/%68ttp/next",
+            "/v1/run/http/%6eext",
+            "/v1/run/http/response/%61bc",
+        ] {
+            let response = guest.send_request(call(forbidden)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{forbidden}");
+        }
+        for bad in ["//v1/run/egress", "/v1//run/output", "/v1/run//http/next"] {
+            let response = guest.send_request(call(bad)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        served.abort();
     }
 
     #[test]

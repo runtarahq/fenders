@@ -28,7 +28,13 @@ use std::{
 mod tests;
 const MANIFEST: &str = "worker-release.json";
 const MAX_MANIFEST: u64 = 64 * 1024;
-const COMPONENTS: [&str; 4] = ["fenders-node", "compile", "launch", "runtime.elf"];
+const COMPONENTS: [&str; 5] = [
+    "fenders-node",
+    "fenders-shim",
+    "compile",
+    "launch",
+    "runtime.elf",
+];
 fn invalid() -> Error {
     Error::invalid("release staging input or retained release is invalid")
 }
@@ -78,6 +84,7 @@ fn protected_root(path: &Path) -> Result<()> {
 fn expected<'a>(release: &'a WorkerRelease, name: &str) -> &'a str {
     match name {
         "fenders-node" => &release.agent_sha256,
+        "fenders-shim" => &release.runtime.shim_sha256,
         "compile" => &release.runtime.compiler_sha256,
         "launch" => &release.runtime.launcher_sha256,
         "runtime.elf" => &release.runtime.runtime_sha256,

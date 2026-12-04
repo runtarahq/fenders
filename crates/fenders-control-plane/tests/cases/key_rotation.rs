@@ -353,3 +353,92 @@ async fn rotation_waits_for_admission_and_includes_the_last_committed_secret() {
     assert!(old.decrypt(&values[0].1).is_err());
     l.finish().await;
 }
+
+#[tokio::test]
+async fn rotate_rejects_current_key_noop_and_log_cursors_use_dedicated_subkey() {
+    let l = Lab::new().await;
+    // Passing the current encryption key when it was never rotated to must fail.
+    let current_path = l.root.path().join("encryption.key");
+    let err = rotate(&l.store.pool, l.root.path(), &current_path, true)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    // Log cursor uses a dedicated HKDF subkey (`fenders-log-cursor-v1`), not the
+    // master Fernet key used for tenant secrets.
+    let node = l.node("cursor-subkey-worker").await;
+    approve_component(&l, &node, true, true).await;
+    let app = l
+        .store
+        .deploy_app(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            fenders_control_plane::apps::AppSubmission {
+                value: json!({
+                    "name": "cursor-app",
+                    "artifact_id": l.artifact,
+                    "triggers": {"manual": true, "http": false}
+                }),
+                key: "cursor-app",
+                domain: "apps.test",
+            },
+        )
+        .await
+        .unwrap();
+    let app_id = s(&app["resource_id"]).to_owned();
+    let logs = l
+        .store
+        .app_logs(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            &app_id,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let cursor = s(&logs["next"]).to_owned();
+    let master = cipher(&current_path);
+    assert!(
+        master.decrypt(&cursor).is_err(),
+        "log cursor must not be decryptable with the master secret key"
+    );
+    // And a ciphertext forged with the master key must be rejected as a log cursor.
+    let forged = master.encrypt(b"{\"kind\":\"app-logs-v1\",\"scope\":{},\"after\":0}");
+    let err = l
+        .store
+        .app_logs(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            &app_id,
+            fenders_control_plane::app_logs::LogPage {
+                after: Some(forged),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    // Revoking an operator credential is caught transactionally by `live_principal`.
+    sqlx::query("UPDATE credentials SET revoked=true WHERE id=$1")
+        .bind(&l.operator.id)
+        .execute(&l.store.pool)
+        .await
+        .unwrap();
+    let err = l
+        .store
+        .app_logs(
+            &l.operator,
+            &l.tenant,
+            &l.project,
+            &app_id,
+            Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    l.finish().await;
+}

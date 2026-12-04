@@ -10,6 +10,10 @@ use crate::{
 pub use fenders_node_protocol::artifacts::*;
 use serde_json::{Value, json};
 
+/// Maximum transient compiler-unavailable / expired-lease attempts before an
+/// upload is permanently rejected instead of burning compiler CPU indefinitely.
+pub const MAX_VALIDATION_ATTEMPTS: i64 = 5;
+
 fn boot(value: &Value) -> Result<&str> {
     let boot = text(&value["boot_id"])?;
     if boot.is_empty() || boot.len() > 128 || boot.chars().any(char::is_control) {
@@ -58,11 +62,14 @@ impl Store {
         identity(artifact)?;
         let artifact_row = one(
             &mut tx,
-            "SELECT retired_at FROM artifacts WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
+            "SELECT retired_at,EXISTS(SELECT 1 FROM audit WHERE tenant_id=$1 AND resource_id=$3 AND action='artifact.delete') AS deleted FROM artifacts WHERE tenant_id=$1 AND project_id=$2 AND id=$3",
             args![tenant, project, artifact],
         )
         .await?;
         if !artifact_row["retired_at"].is_null() {
+            if b(&artifact_row["deleted"]) {
+                return Err(Error::missing());
+            }
             return Err(Error::new(
                 axum::http::StatusCode::GONE,
                 "Unused upload expired. Upload the component again.",
@@ -90,7 +97,7 @@ impl Store {
         }
         // Advance the generation on the next claim. All expired owners immediately
         // lose content/result access, even if no replacement worker is available.
-        exec(&mut tx, "UPDATE artifact_validations v SET state='pending',node_id=NULL,node_boot=NULL,lease_until=NULL,available_at=now(),error='compiler-unavailable',updated=now() WHERE state='validating' AND (lease_until<=now() OR EXISTS(SELECT 1 FROM nodes n WHERE n.id=v.node_id AND (n.disabled OR n.boot_id IS DISTINCT FROM v.node_boot OR n.runtime<>v.runtime OR n.observed_confinement IS DISTINCT FROM $1)))", args![HOST_CONFINEMENT]).await?;
+        exec(&mut tx, "UPDATE artifact_validations v SET state=CASE WHEN v.attempts>=$2 THEN 'rejected' ELSE 'pending' END,node_id=NULL,node_boot=NULL,lease_until=NULL,available_at=now(),error=CASE WHEN v.attempts>=$2 THEN 'component-not-accepted' ELSE 'compiler-unavailable' END,updated=now() WHERE state='validating' AND (lease_until<=now() OR EXISTS(SELECT 1 FROM nodes n WHERE n.id=v.node_id AND (n.disabled OR n.boot_id IS DISTINCT FROM v.node_boot OR n.runtime<>v.runtime OR n.observed_confinement IS DISTINCT FROM $1)))", args![HOST_CONFINEMENT, MAX_VALIDATION_ATTEMPTS]).await?;
         let existing = optional(&mut tx, "SELECT v.*,a.digest,a.size,a.tenant_id FROM artifact_validations v JOIN artifacts a ON a.id=v.artifact_id WHERE v.node_id=$1 AND v.node_boot=$2 AND v.state='validating' AND a.retired_at IS NULL", args![node,boot]).await?;
         let claim = if let Some(row) = existing {
             job(&row)
@@ -100,7 +107,7 @@ impl Store {
         // whose last was taken up longest ago, not the oldest of all. Nodes
         // compile one at a time, and a workspace that uploads a hundred
         // would otherwise hold every other's behind them.
-        } else if let Some(row) = optional(&mut tx, "SELECT v.artifact_id FROM artifact_validations v WHERE v.state='pending' AND v.runtime=$1 AND v.available_at<=now() AND EXISTS(SELECT 1 FROM artifacts a WHERE a.id=v.artifact_id AND a.retired_at IS NULL) ORDER BY (SELECT max(o.updated) FROM artifact_validations o WHERE o.tenant_id=v.tenant_id AND o.generation>0 AND o.state<>'pending') NULLS FIRST,v.available_at,v.created,v.artifact_id LIMIT 1 FOR UPDATE OF v", args![RUNTIME]).await? {
+        } else if let Some(row) = optional(&mut tx, "SELECT v.artifact_id FROM artifact_validations v WHERE v.state='pending' AND v.attempts<$2 AND v.runtime=$1 AND v.available_at<=now() AND EXISTS(SELECT 1 FROM artifacts a WHERE a.id=v.artifact_id AND a.retired_at IS NULL) ORDER BY (SELECT max(o.updated) FROM artifact_validations o WHERE o.tenant_id=v.tenant_id AND o.generation>0 AND o.state<>'pending') NULLS FIRST,v.available_at,v.created,v.artifact_id LIMIT 1 FOR UPDATE OF v", args![RUNTIME, MAX_VALIDATION_ATTEMPTS]).await? {
             let next = one(&mut tx, "UPDATE artifact_validations SET state='validating',generation=generation+1,attempts=attempts+1,node_id=$1,node_boot=$2,lease_until=now()+interval '5 minutes',error=NULL,updated=now() WHERE artifact_id=$3 RETURNING generation", args![node,boot,row["artifact_id"]]).await?;
             let row = assigned(&mut tx, node, boot, s(&row["artifact_id"]), n(&next["generation"])).await?;
             job(&row)
@@ -155,20 +162,23 @@ impl Store {
         let boot = boot(&value)?;
         let mut tx = self.watched_transaction().await?;
         let row = assigned(&mut tx, node, boot, artifact, generation).await?;
-        let state = if let Some(inspection) = value.get("inspection") {
+        let (state, error_value) = if let Some(inspection) = value.get("inspection") {
             validate_inspection(inspection, s(&row["digest"]), n(&row["size"]) as usize)?;
-            "valid"
+            ("valid", Value::Null)
         } else {
             match s(&value["error"]) {
-                code if component_rejection(code).is_some() => "rejected",
-                "compiler-unavailable" => "pending",
+                code if component_rejection(code).is_some() => ("rejected", json!(code)),
+                "compiler-unavailable" if n(&row["attempts"]) >= MAX_VALIDATION_ATTEMPTS => {
+                    ("rejected", json!("component-not-accepted"))
+                }
+                "compiler-unavailable" => ("pending", json!("compiler-unavailable")),
                 _ => return Err(Error::invalid("unknown component validation error")),
             }
         };
         if row["state"] != "validating" {
             if row["state"] == state
                 && row["inspection"] == value["inspection"]
-                && row["error"] == value["error"]
+                && row["error"] == error_value
             {
                 return Ok(json!({"accepted":true}));
             }
@@ -177,7 +187,10 @@ impl Store {
         if row["lease_active"] != true {
             return Err(conflict("component validation lease expired"));
         }
-        exec(&mut tx, "UPDATE artifact_validations SET state=$1,inspection=$2::jsonb,error=$3,lease_until=NULL,available_at=now()+interval '30 seconds',updated=now() WHERE artifact_id=$4", args![state,value["inspection"],value["error"],artifact]).await?;
+        let backoff_seconds = 30i64
+            .saturating_mul(1i64 << (n(&row["attempts"]).saturating_sub(1).clamp(0, 5) as u32))
+            .min(960);
+        exec(&mut tx, "UPDATE artifact_validations SET state=$1,inspection=$2::jsonb,error=$3,lease_until=NULL,available_at=now()+make_interval(secs=>$4::bigint),updated=now() WHERE artifact_id=$5", args![state,value["inspection"],error_value,backoff_seconds,artifact]).await?;
         Self::audit_system(
             &mut tx,
             node,

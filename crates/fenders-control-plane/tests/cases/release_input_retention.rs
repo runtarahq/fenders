@@ -406,3 +406,20 @@ async fn release_input_retention_has_independent_sql_recovery_immutability_and_r
     assert!(sqlx::query("INSERT INTO ingress_reservations(id,tenant_id,project_id,period,bytes,app_id,release_id,app_revision) VALUES($1,$2,$3,date_trunc('month',now()),1,$4,$5,1)").bind(uid()).bind(&l.tenant).bind(&l.project).bind(&app).bind(&id).execute(&l.store.pool).await.is_err());
     l.finish().await;
 }
+
+#[tokio::test]
+async fn release_input_retention_retires_when_executions_have_settled_closed_egress_budgets() {
+    let (l, app, id) = setup().await;
+    let node = l.node("egress-release-node").await;
+    let exec_id = uid();
+    sqlx::query("INSERT INTO executions(id,tenant_id,project_id,spec,cpu_percent,memory_mib,reserved,state,desired,observation,created,updated,finished_at) VALUES($1,$2,$3,'{}',1,64,false,'exited','stopped','{\"exit_code\":0}',now()-interval '40 days',now()-interval '40 days',now()-interval '40 days')")
+        .bind(&exec_id).bind(&l.tenant).bind(&l.project).execute(&l.store.pool).await.unwrap();
+    sqlx::query("INSERT INTO app_runs(id,tenant_id,project_id,app_id,release_id,execution_id,source,admission,created,admission_updated) VALUES($1,$2,$3,$4,$5,$6,'manual','admitted',now()-interval '40 days',now()-interval '40 days')")
+        .bind(uid()).bind(&l.tenant).bind(&l.project).bind(&app).bind(&id).bind(&exec_id).execute(&l.store.pool).await.unwrap();
+    sqlx::query("INSERT INTO execution_egress_budgets(execution_id,tenant_id,project_id,node_id,boot_id,launcher_digest,generation,state,ceiling_bytes,held_bytes,closure,closed_at) VALUES($1,$2,$3,$4,'test-boot',repeat('a',64),1,'closed',100,0,'terminal-exact',now())")
+        .bind(&exec_id).bind(&l.tenant).bind(&l.project).bind(s(&node["id"])).execute(&l.store.pool).await.unwrap();
+    age(&l, &id).await;
+    retire(&l).await;
+    assert!(row(&l, &id).await["inputs_retired_at"].is_string());
+    l.finish().await;
+}

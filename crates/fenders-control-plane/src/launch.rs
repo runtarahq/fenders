@@ -63,7 +63,7 @@ pub(crate) const QUERY: &str = "SELECT e.tenant_id,e.project_id,e.node_id,n.boot
     (e.desired='running' AND e.spec->>'mode'='http') AS http,m.app_id AS managed,m.execution_id=e.id AS serves,m.candidate_execution_id=e.id AS candidate,
     EXISTS(SELECT 1 FROM app_http_extras x WHERE x.execution_id=e.id AND x.app_id=m.app_id AND x.generation=m.generation-CASE WHEN m.candidate_until IS NOT NULL THEN 1 ELSE 0 END) AS extra,
     (SELECT a.id FROM apps a WHERE a.configuration->>'websocket'='true' AND a.id=COALESCE((SELECT app_id FROM app_http_attempts WHERE execution_id=e.id),(SELECT app_id FROM app_runs WHERE execution_id=e.id))) AS websocket_app,
-    (SELECT x.edge_id FROM app_edges x WHERE x.app_id=COALESCE(m.app_id,(SELECT app_id FROM app_http_attempts WHERE execution_id=e.id))) AS owner
+    (SELECT x.edge_id FROM app_edges x WHERE x.app_id=COALESCE(m.app_id,(SELECT app_id FROM app_http_attempts WHERE execution_id=e.id),(SELECT app_id FROM app_runs WHERE execution_id=e.id))) AS owner
     FROM executions e LEFT JOIN nodes n ON n.id=e.node_id LEFT JOIN app_http m ON m.deployment_id=e.deployment_id
     WHERE e.id=$1 AND e.generation=$2 AND e.reserved";
 
