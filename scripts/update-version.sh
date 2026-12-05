@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Sets the release version: the VERSION file and every workspace crate's
-# package version. Cargo.lock is refreshed by the caller (scripts/release.sh).
+# Sets the version the workspace's crates say: the VERSION file and every
+# workspace crate's package version; refresh Cargo.lock after it. A release
+# is not made here: a build of main is promoted unchanged (release.yml), and
+# reports its build (FENDERS_BUILD_ID).
 #
 # Usage: scripts/update-version.sh <version>
 # Example: scripts/update-version.sh 0.2.0

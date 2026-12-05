@@ -1,21 +1,19 @@
 name: release
-# A v*.*.* tag (cut by scripts/release.sh) publishes the worker bundle on
-# that tag's release, a pre-release until it is published: Runtara Cloud
-# releases fenders with runtara, at one version, and publishes the release once
-# they are checked together.
-#
-# A push to main builds the same bundle as VERSION-dev.COMMIT (the commit's
-# first 12 hex digits), fenders-worker-VERSION-dev.COMMIT.tar.gz, and adds it to
-# the rolling `dev` pre-release, whose tag moves to that commit. Each keeps its
+# Every push to main builds the worker bundle once and adds it, under its
+# commit, to the rolling `dev` pre-release (fenders-worker-<commit12>.tar.gz
+# and its .sha256, attested), whose tag moves to that commit. Each keeps its
 # own name, so a build against a commit of fenders (Runtara Cloud's fleet)
 # installs its nodes from that commit's bundle while newer ones land beside
-# it; the newest 20 are kept.
+# it; the newest 10 commits and every one of the last 7 days are kept (at
+# most 100). The binaries report the build (FENDERS_BUILD_ID=build-<commit12>).
+#
+# A release is such a bundle promoted unchanged, with runtara at one version,
+# by Runtara Cloud's Promote workflow: its commit tagged vX.Y.Z and the bundle
+# published as fenders-worker-X.Y.Z.tar.gz (the node role installs it under
+# that name). So a tag builds nothing.
 on:
   push:
     branches: [main]
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
-      - "v[0-9]+.[0-9]+.[0-9]+-*"
 # Queue rather than cancel: an interrupted publish leaves a partial release.
 concurrency:
   group: release-${{ github.ref }}
@@ -28,6 +26,9 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # The bundle's provenance (actions/attest-build-provenance).
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -39,19 +40,12 @@ jobs:
             --target x86_64-unknown-linux-musl,wasm32-wasip2
           rustup show
 
-      # The tag is the version, and must match VERSION; on main, VERSION-dev.COMMIT.
+      # The build: build-COMMIT, as every runtara repository names its builds.
       - name: Version
         id: version
         run: |
-          base=$(tr -d '[:space:]' < VERSION)
-          if [[ $GITHUB_REF_TYPE == tag ]]; then
-            version=${GITHUB_REF_NAME#v}
-            [[ $version == "$base" ]] || { echo "tag $GITHUB_REF_NAME does not match VERSION ($base)" >&2; exit 1; }
-          else
-            version="${base%%-*}-dev.${GITHUB_SHA::12}"
-          fi
-          [[ $version =~ ^[0-9A-Za-z.-]+$ ]] || { echo "unusable version: $version" >&2; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "version=build-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "commit=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
 
       # The binaries report, and the manifest records, the bundle's version.
       - name: Build
@@ -79,10 +73,11 @@ jobs:
       - name: Package
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ steps.version.outputs.commit }}
         run: |
           set -euo pipefail
           cd dist
-          tarball="fenders-worker-$VERSION.tar.gz"
+          tarball="fenders-worker-$COMMIT.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" \
             -czf "$tarball" "$VERSION"
@@ -92,46 +87,43 @@ jobs:
           mkdir unpacked && tar -xzf "$tarball" -C unpacked
           (cd "unpacked/$VERSION" && sha256sum --check SHA256SUMS)
 
-      - name: Publish
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          cd dist
-          gh release create "$GITHUB_REF_NAME" \
-            --title "$GITHUB_REF_NAME" \
-            --notes "Worker bundle fenders-worker-$VERSION built from ${GITHUB_SHA}." \
-            --prerelease --latest=false \
-            "fenders-worker-$VERSION.tar.gz" \
-            "fenders-worker-$VERSION.tar.gz.sha256"
+      # Signed by this workflow's identity: what a release promotes is checked to be what was
+      # built here.
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: dist/fenders-worker-${{ steps.version.outputs.commit }}.tar.gz
 
       - name: Publish on the rolling dev pre-release
-        if: github.ref_type != 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ steps.version.outputs.commit }}
         run: |
           set -euo pipefail
           cd dist
-          notes="Rolling development bundles, one per push to main: fenders-worker-VERSION-dev.COMMIT.tar.gz, the newest 20. Newest: fenders-worker-$VERSION, built from ${GITHUB_SHA}. Not for production."
+          bundle="fenders-worker-$COMMIT.tar.gz"
+          notes="Builds of main, one per push: fenders-worker-COMMIT.tar.gz, the newest 10 commits and every one of the last 7 days. Newest: $bundle, built from ${GITHUB_SHA}. A release is one of these, promoted unchanged."
           # The bundle first, then the tag: `dev` never names a commit whose bundle
           # is not there.
           if gh release view dev >/dev/null 2>&1; then
-            gh release upload dev --clobber "fenders-worker-$VERSION.tar.gz" "fenders-worker-$VERSION.tar.gz.sha256"
+            gh release upload dev --clobber "$bundle" "$bundle.sha256"
             gh api -X PATCH "repos/$GH_REPO/git/refs/tags/dev" -f sha="$GITHUB_SHA" -F force=true >/dev/null
-            gh release edit dev --prerelease --latest=false --notes "$notes"
+            gh release edit dev --prerelease --latest=false --title "Builds of main (dev)" --notes "$notes"
           else
             gh release create dev --prerelease --latest=false --target "$GITHUB_SHA" \
-              --title "Development bundles (dev)" --notes "$notes" \
-              "fenders-worker-$VERSION.tar.gz" "fenders-worker-$VERSION.tar.gz.sha256"
+              --title "Builds of main (dev)" --notes "$notes" "$bundle" "$bundle.sha256"
           fi
-          # The newest 20 bundles, each with its .sha256.
-          gh api "repos/$GH_REPO/releases/tags/dev" --jq '.assets | sort_by(.created_at) | reverse
-              | map(select(.name | endswith(".tar.gz"))) | .[20:] | .[].name' |
-            while read -r old; do
-              gh release delete-asset dev "$old" --yes
-              gh release delete-asset dev "$old.sha256" --yes || true
-            done
+          # Builds beyond the newest 10 commits and older than 7 days (at most 100): a release
+          # promotes a build Runtara Cloud's dev ran, which is younger. Each with its .sha256.
+          id=$(gh api "repos/$GH_REPO/releases/tags/dev" --jq .id)
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '.[] | [.id, .name, .created_at] | @tsv' > assets.tsv
+          cutoff=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          keep=$(sed -nE 's/^[0-9]+\tfenders-worker-(.+)\.tar\.gz(\.sha256)?\t(.*)$/\3 \1/p' assets.tsv \
+              | sort -r | awk -v cutoff="$cutoff" '!seen[$2]++ { n++; if (n <= 10 || ($1 >= cutoff && n <= 100)) print $2 }')
+          while IFS=$'\t' read -r asset name _; do
+            build=$(sed -nE 's/^fenders-worker-(.+)\.tar\.gz(\.sha256)?$/\1/p' <<< "$name")
+            [ -n "$build" ] || continue
+            grep -qxF "$build" <<< "$keep" && continue
+            echo "removing $name"
+            gh api -X DELETE "repos/$GH_REPO/releases/assets/$asset"
+          done < assets.tsv
