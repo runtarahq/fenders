@@ -13,7 +13,7 @@ publish.workspace = true
 [dependencies]
 fenders-egress = { path = "../fenders-egress" }
 fenders-service-trust = { path = "../fenders-service-trust" }
-wasmtime-wasi-http = { version = "=50.0.3", default-features = false, features = ["default-send-request"] }
+wasmtime-wasi-http = { version = "=50.0.4", default-features = false, features = ["default-send-request"] }
 bytes = { version = "1.11.1", default-features = false }
 http = "1.5.0"
 http-body = "1.0.1"
