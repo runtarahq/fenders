@@ -242,43 +242,42 @@ fn output_capture(value: &Value, env: &Value) -> Result<Value> {
     Ok(json!({"redact_env": redact}))
 }
 
+/// Every field a guest launch spec may carry: what [`validate_spec`] accepts.
+pub const GUEST_FIELDS: &[&str] = &[
+    "artifact",
+    "mode",
+    "cpu_percent",
+    "guest_memory_mib",
+    "host_memory_mib",
+    "wasm_memory_mib",
+    "fuel",
+    "fuel_refuel",
+    "instances",
+    "table_elements",
+    "tables",
+    "memories",
+    "wasm_stack_kib",
+    "lifetime_seconds",
+    "request_timeout_ms",
+    "http_concurrency",
+    "tcp_allow",
+    "http_allow",
+    "host_origin",
+    "host_origin_concurrency",
+    "http_trust",
+    "http_public_targets",
+    "http_runtime_digest",
+    "dns_server",
+    "env",
+    "network_deadline_ns",
+    "network_start_blocked",
+    "egress_budget",
+    "run_context",
+    "output",
+];
+
 pub fn validate_spec(value: &Value) -> Result<Value> {
-    fields(
-        value,
-        &[
-            "artifact",
-            "mode",
-            "cpu_percent",
-            "guest_memory_mib",
-            "host_memory_mib",
-            "wasm_memory_mib",
-            "fuel",
-            "fuel_refuel",
-            "instances",
-            "table_elements",
-            "tables",
-            "memories",
-            "wasm_stack_kib",
-            "lifetime_seconds",
-            "request_timeout_ms",
-            "http_concurrency",
-            "tcp_allow",
-            "http_allow",
-            "host_origin",
-            "host_origin_concurrency",
-            "http_trust",
-            "http_public_targets",
-            "http_runtime_digest",
-            "dns_server",
-            "env",
-            "network_deadline_ns",
-            "network_start_blocked",
-            "egress_budget",
-            "run_context",
-            "output",
-        ],
-        &["artifact"],
-    )?;
+    fields(value, GUEST_FIELDS, &["artifact"])?;
     let artifact = text(&value["artifact"])?;
     if artifact.len() != 64
         || !artifact
