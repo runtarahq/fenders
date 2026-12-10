@@ -394,6 +394,55 @@ mod tests {
         })
     }
 
+    /// The written contract (`docs/RUN-CONTRACT.md`) names every field a
+    /// spec may carry: one added here and not there fails.
+    #[test]
+    fn the_run_contract_names_every_spec_field() {
+        let contract = include_str!("../../../docs/RUN-CONTRACT.md");
+        for field in [
+            "protocol",
+            "run",
+            "channel",
+            "artifact",
+            "runtime",
+            "uid",
+            "gid",
+            "cpu",
+            "guest",
+            "launcher",
+            "share_core",
+            "warm",
+            "execution",
+            "generation",
+            "trace_id",
+            "endpoint",
+            "credential",
+            "trust",
+            "ca_pem",
+            "pin",
+            "server_name",
+            "component",
+            "component_sha256",
+            "dir",
+            "id",
+            "key",
+        ] {
+            assert!(
+                contract.contains(&format!("`{field}`"))
+                    || contract.contains(&format!("{{{field}"))
+                    || contract.contains(&format!(", {field}")),
+                "docs/RUN-CONTRACT.md does not name {field}"
+            );
+        }
+        for field in fenders_node::core::GUEST_FIELDS {
+            assert!(
+                contract.contains(field),
+                "docs/RUN-CONTRACT.md does not name guest.{field}"
+            );
+        }
+        assert!(contract.contains(&format!("\"protocol\": {PROTOCOL}")));
+    }
+
     #[test]
     fn a_vm_has_a_core_of_its_own_unless_told_to_share() {
         let parse = |value: &Value| Spec::parse(&serde_json::to_vec(value).unwrap());
